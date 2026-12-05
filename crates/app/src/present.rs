@@ -118,6 +118,9 @@ pub fn spawn(
                         let before = (v.source(), v.content());
                         v.tex = tex;
                         v.coded = coded;
+                        // The device's orientation against the new stream's
+                        // turn, before this frame is drawn.
+                        v.follow_device();
                         tracing::info!("picture: {}", v.describe());
                         // A new shape (first frame, device switch, the
                         // stream turning): the window follows, on its thread.

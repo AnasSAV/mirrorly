@@ -101,6 +101,15 @@ impl Rotation {
     pub fn sideways(self) -> bool {
         matches!(self, Rotation::R90 | Rotation::R270)
     }
+
+    /// The turn that undoes this one.
+    pub fn inverse(self) -> Rotation {
+        match self {
+            Rotation::R90 => Rotation::R270,
+            Rotation::R270 => Rotation::R90,
+            r => r,
+        }
+    }
 }
 
 /// A rectangle in whole pixels.
@@ -404,6 +413,7 @@ mod tests {
             for b in ALL {
                 let ab = a.then(b);
                 assert_eq!(ab.degrees(), (a.degrees() + b.degrees()) % 360);
+                assert_eq!(ab.then(b.inverse()), a);
                 for p in [(0.1, 0.2), (0.0, 1.0), (0.75, 0.33)] {
                     // Displayed -> source (view turn b), source -> panel (a).
                     let via = b.picture_to_panel(p.0, p.1);

@@ -190,12 +190,12 @@ as it does on Windows (arrows, Home, End, Page Up and Down, Delete).
 | <kbd>F4</kbd> / <kbd>F5</kbd> | Volume down / up |
 | <kbd>F6</kbd> | Screenshot (Pictures › Mirrorly) |
 | <kbd>F7</kbd> | Start / stop recording (Videos › Mirrorly) |
-| <kbd>F8</kbd> | iPad sending a landscape picture: turn where touches land, if taps miss |
+| <kbd>F8</kbd> | iPad sending a landscape picture: if it shows the wrong way round (or taps miss), try the next turn |
 | <kbd>F11</kbd> | Fullscreen |
-| <kbd>F12</kbd> / <kbd>Shift</kbd> <kbd>F12</kbd> | Rotate the view for landscape apps |
+| <kbd>F12</kbd> / <kbd>Shift</kbd> <kbd>F12</kbd> | Rotate the view by hand |
 
-> The iPhone always sends its screen upright, so when an app turns sideways,
-> rotate the view with <kbd>F12</kbd> or the rotate button.
+> The window turns by itself when the phone does. <kbd>F12</kbd> or the rotate
+> button turns it by hand, until the phone turns again.
 
 ### Disconnect and switch iPhones
 
@@ -513,10 +513,12 @@ Not yet: Mirrorly shows the screen only, and recordings have no sound.
 </details>
 
 <details>
-<summary><b>Why doesn't the window turn by itself when an app goes landscape?</b></summary>
+<summary><b>Does the window turn by itself when the phone goes landscape?</b></summary>
 
-The iPhone always sends its screen upright and doesn't say which way an app is
-turned. Use <kbd>F12</kbd> or the rotate button on the bar.
+Yes. The video itself doesn't say which way the screen is turned, but the
+phone's home screen service does: Mirrorly asks it a few times a second and
+turns the window to match, over USB and Wi-Fi. <kbd>F12</kbd> or the rotate
+button still turns it by hand, until the phone turns again.
 </details>
 
 <details>
@@ -548,14 +550,14 @@ is in front, which made it unreliable.
 <details>
 <summary><b>Does it work with an iPad?</b></summary>
 
-Yes, in portrait and landscape. Turn the view with <kbd>F12</kbd> to match the
-iPad, and the Home and App Switcher swipes come from the bottom of what you
-see. Everything else (keyboard, clipboard, drag and drop) works the same as on
+Yes, in portrait and landscape. The window turns with the iPad, and the Home
+and App Switcher swipes come from the bottom of what you see. Everything else (keyboard, clipboard, drag and drop) works the same as on
 an iPhone.
 
 Some iPads (e.g. the iPad mini 6, on iPadOS 27) send their screen as a
-landscape picture; the window takes that shape by itself. If taps then land in
-the wrong place, press <kbd>F8</kbd> until they don't.
+landscape picture; the window takes that shape by itself. If the picture is
+then the wrong way round (or, if it can't tell which way the iPad is turned,
+taps land in the wrong place), press <kbd>F8</kbd> until it isn't.
 </details>
 
 ---

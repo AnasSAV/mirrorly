@@ -1158,27 +1158,59 @@ impl App {
             self.stop_recording();
             self.toast("The picture changed shape: recording saved up to here", 4.0);
         }
+        // The view follows the device against the new stream's turn.
+        self.shared.view.lock().unwrap().follow_device();
         self.release_all();
         self.fit_to_picture();
         self.slot.request_redraw();
+    }
+
+    /// The device turned (SpringBoard). Turn the view so the picture is
+    /// upright and touches land as the device's interface is turned. F12
+    /// still overrides until the next turn.
+    fn device_turned(&mut self, o: device::orientation::Orientation) {
+        let (turned, desc) = {
+            let mut v = self.shared.view.lock().unwrap();
+            v.device_turn = Some(o.panel_turn());
+            (v.follow_device(), v.describe())
+        };
+        if turned {
+            tracing::info!("view follows the device ({o:?}): {desc}");
+            self.release_all();
+            self.apply_size();
+            self.slot.request_redraw();
+        }
     }
 
     /// F8: the other way round for a stream whose raster is turned from the
     /// panel (an iPad sending landscape). Only touches move: the picture
     /// stays as it is. Nothing tells which way the stream is turned, so if
     /// taps land in the wrong place, this is the fix.
+    ///
+    /// When the device reports its orientation, touches follow that
+    /// instead, so this turns the picture: use it if the picture is the
+    /// wrong way round while taps land right.
     fn cycle_touch_turn(&mut self) {
-        let (turn, applies) = {
+        let (turn, applies, following) = {
             let mut v = self.shared.view.lock().unwrap();
             v.landscape_turn = v.landscape_turn.next();
-            (v.landscape_turn, v.source().is_some_and(|s| s.turn != input::geom::Rotation::R0))
+            let applies = v.source().is_some_and(|s| s.turn != input::geom::Rotation::R0);
+            let following = v.device_turn.is_some();
+            v.follow_device();
+            (v.landscape_turn, applies, following)
         };
-        tracing::info!("landscape stream touch turn now {}° (applies to this stream: {applies})", turn.degrees());
+        tracing::info!("landscape stream turn now {}° (applies to this stream: {applies}, following the device: {following})", turn.degrees());
         self.release_all();
-        self.toast(
-            if applies { format!("Touch mapping turned to {}°", turn.degrees()) } else { "Touch mapping only changes for a turned stream".into() },
-            2.0,
-        );
+        if following {
+            self.apply_size();
+            self.slot.request_redraw();
+        }
+        let text = match (applies, following) {
+            (false, _) => "Only changes anything for a turned stream".to_string(),
+            (true, true) => format!("Picture turned (stream turn {}°)", turn.degrees()),
+            (true, false) => format!("Touch mapping turned to {}°", turn.degrees()),
+        };
+        self.toast(text, 2.0);
     }
 
     fn toggle_fullscreen(&mut self) {
@@ -1513,6 +1545,7 @@ impl ApplicationHandler<UserEvent> for App {
         match ev {
             DeviceEvent::Status(_) => {}
             DeviceEvent::Clipboard(c) => self.clipboard(c),
+            DeviceEvent::Orientation(o) => self.device_turned(o),
             DeviceEvent::Connected(info) => {
                 // First connection done: the welcome checklist retires.
                 if self.shared.chrome.lock().unwrap().welcome.take().is_some() {

@@ -10,6 +10,7 @@ pub mod ddi;
 pub mod feedback;
 pub mod hid;
 pub mod media;
+pub mod orientation;
 pub mod pairing;
 pub mod paths;
 pub mod phones;

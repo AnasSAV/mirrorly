@@ -42,6 +42,10 @@ pub struct View {
     /// content). Nothing says which way, so this defaults to the landscape
     /// turn verified on an iPad on 2026-10-19 and can be cycled by hand (F8).
     pub landscape_turn: Rotation,
+    /// The device's interface as the panel turned, when the device says
+    /// (SpringBoard). The view follows it; F12 still overrides until
+    /// the device turns again.
+    pub device_turn: Option<Rotation>,
     pub indicator: Option<Indicator>,
     /// Dark frame around the screen, physical px.
     pub bezel: f64,
@@ -56,6 +60,7 @@ impl Default for View {
             screen: DEFAULT_SCREEN,
             rotation: Rotation::R0,
             landscape_turn: DEFAULT_LANDSCAPE_TURN,
+            device_turn: None,
             indicator: None,
             bezel: 0.0,
         }
@@ -148,11 +153,25 @@ impl View {
         )
     }
 
-    /// Forget the previous stream's picture (a new session is starting).
+    /// Turn the view to match the device's interface, if the device has
+    /// said which way it is turned: the source's own turn, then the view's,
+    /// must come to the device's. True if the view turned.
+    pub fn follow_device(&mut self) -> bool {
+        let Some(device) = self.device_turn else { return false };
+        let source = self.source().map_or(Rotation::R0, |s| s.turn);
+        let rotation = device.then(source.inverse());
+        let turned = rotation != self.rotation;
+        self.rotation = rotation;
+        turned
+    }
+
+    /// Forget the previous stream's picture and orientation (a new session
+    /// is starting).
     pub fn new_session(&mut self, screen: (u32, u32)) {
         self.screen = screen;
         self.coded = None;
         self.tex = None;
+        self.device_turn = None;
     }
 }
 
@@ -247,6 +266,53 @@ mod tests {
             let (x, y) = m.to_window(p.0, p.1);
             assert!((x - m.view.x - 5.0).abs() < 1e-9 && (y - m.view.y - 7.0).abs() < 1e-9);
         }
+    }
+
+    #[test]
+    fn view_follows_the_ipad() {
+        // The iPad's landscape stream (source turn 270°) in each orientation
+        // (device turns as device::orientation gives them).
+        let mut v = view((1488, 2266), (2272, 1504), (2304, 1536));
+        for (device, view_turn, landscape) in [
+            (Rotation::R270, Rotation::R0, true),  // LandscapeRight: as streamed
+            (Rotation::R0, Rotation::R90, false),  // Portrait
+            (Rotation::R90, Rotation::R180, true), // LandscapeLeft
+            (Rotation::R180, Rotation::R270, false), // PortraitUpsideDown
+        ] {
+            v.device_turn = Some(device);
+            v.follow_device();
+            assert_eq!(v.rotation, view_turn, "{device:?}");
+            // Touches map to the panel the way the device's interface is turned.
+            assert_eq!(v.panel_rotation(), device);
+            let (w, h) = v.content();
+            assert_eq!(w > h, landscape, "{device:?}");
+        }
+        // Already there: nothing to do.
+        assert!(!v.follow_device());
+    }
+
+    #[test]
+    fn view_follows_an_iphone() {
+        // Portrait stream: the view turns exactly as the device does.
+        let mut v = view((1320, 2868), (1328, 2896), (1408, 2944));
+        v.device_turn = Some(Rotation::R270);
+        assert!(v.follow_device());
+        assert_eq!((v.rotation, v.panel_rotation()), (Rotation::R270, Rotation::R270));
+        let (w, h) = v.content();
+        assert!(w > h);
+        // No orientation (Wi-Fi): the view is left as the user set it.
+        v.device_turn = None;
+        v.rotation = Rotation::R90;
+        assert!(!v.follow_device());
+        assert_eq!(v.rotation, Rotation::R90);
+    }
+
+    #[test]
+    fn new_session_forgets_the_orientation() {
+        let mut v = view((1488, 2266), (2272, 1504), (2304, 1536));
+        v.device_turn = Some(Rotation::R0);
+        v.new_session((1320, 2868));
+        assert_eq!(v.device_turn, None);
     }
 
     #[test]
