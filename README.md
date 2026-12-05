@@ -190,6 +190,7 @@ as it does on Windows (arrows, Home, End, Page Up and Down, Delete).
 | <kbd>F4</kbd> / <kbd>F5</kbd> | Volume down / up |
 | <kbd>F6</kbd> | Screenshot (Pictures › Mirrorly) |
 | <kbd>F7</kbd> | Start / stop recording (Videos › Mirrorly) |
+| <kbd>F8</kbd> | iPad sending a landscape picture: turn where touches land, if taps miss |
 | <kbd>F11</kbd> | Fullscreen |
 | <kbd>F12</kbd> / <kbd>Shift</kbd> <kbd>F12</kbd> | Rotate the view for landscape apps |
 
@@ -551,6 +552,10 @@ Yes, in portrait and landscape. Turn the view with <kbd>F12</kbd> to match the
 iPad, and the Home and App Switcher swipes come from the bottom of what you
 see. Everything else (keyboard, clipboard, drag and drop) works the same as on
 an iPhone.
+
+Some iPads (e.g. the iPad mini 6, on iPadOS 27) send their screen as a
+landscape picture; the window takes that shape by itself. If taps then land in
+the wrong place, press <kbd>F8</kbd> until they don't.
 </details>
 
 ---
