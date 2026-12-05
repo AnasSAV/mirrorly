@@ -38,6 +38,9 @@ pub struct PresentOpts {
     pub csv: Option<mpsc::Sender<FrameRecord>>,
     /// Converts DXGI's raw QPC timestamps to the app's µs clock.
     pub qpc_to_us: fn(i64) -> u64,
+    /// Called (on the present thread) when the stream's picture changes
+    /// shape, so the window thread can resize. Not called per frame.
+    pub geometry_changed: Box<dyn Fn() + Send>,
 }
 
 /// A Present() waiting for DXGI to report when it reached the screen.
@@ -106,22 +109,22 @@ pub fn spawn(
             }
 
             let mut responded_tap = None;
-            let (window, scene_view, uv_max, rotation, dots) = {
+            let (window, scene_view, uv, rotation, dots) = {
                 let mut v = shared.view.lock().unwrap();
                 if let Some(f) = &frame {
                     let tex = Some((f.picture.tex_width, f.picture.tex_height));
-                    if v.tex != tex {
-                        tracing::info!(
-                            "picture: coded {}x{} in a {}x{} texture; panel {}x{}",
-                            f.picture.width,
-                            f.picture.height,
-                            f.picture.tex_width,
-                            f.picture.tex_height,
-                            v.screen.0,
-                            v.screen.1
-                        );
+                    let coded = Some((f.picture.width, f.picture.height));
+                    if v.tex != tex || v.coded != coded {
+                        let before = (v.source(), v.content());
+                        v.tex = tex;
+                        v.coded = coded;
+                        tracing::info!("picture: {}", v.describe());
+                        // A new shape (first frame, device switch, the
+                        // stream turning): the window follows, on its thread.
+                        if before != (v.source(), v.content()) {
+                            (opts.geometry_changed)();
+                        }
                     }
-                    v.tex = tex;
                     if is_new {
                         responded_tap = update_indicator(&mut v.indicator, f, &mut sizes, wake);
                     }
@@ -139,7 +142,7 @@ pub fn spawn(
                     let (cx, cy) = (m.view.x + m.view.w / 2.0, m.view.y + opts.dot_radius);
                     dots.push((cx, cy, r, quality.level.color()));
                 }
-                (v.window, m.view, v.uv_max(), v.rotation, dots)
+                (v.window, m.view, v.uv(), v.rotation, dots)
             };
 
             if r.size != window {
@@ -170,7 +173,7 @@ pub fn spawn(
                 frame_color: shared.chrome.lock().unwrap().theme.frame,
                 picture: frame.as_ref().map(|f| (&f.picture.texture, f.picture.index)),
                 view: scene_view,
-                uv_max,
+                uv,
                 rotation,
                 corner_radius: layout::corner_radius(scene_view),
                 dots,

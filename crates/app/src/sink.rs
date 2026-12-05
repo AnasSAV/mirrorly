@@ -33,8 +33,10 @@ impl VideoSink {
 impl MediaSink for VideoSink {
     fn session_started(&mut self, info: &DeviceInfo, _keyframes: KeyframeRequester) {
         // The device's panel, before its first frame is drawn (an iPad's
-        // differs from the iPhone default; the window follows on Connected).
-        self.shared.view.lock().unwrap().screen = (info.screen_w, info.screen_h);
+        // differs from the iPhone default; the window follows on Connected
+        // and again once the first frame shows the stream's real shape).
+        // The previous device's picture size must not outlive its session.
+        self.shared.view.lock().unwrap().new_session((info.screen_w, info.screen_h));
         self.depack = Depacketizer::new();
         self.reported_lost = 0;
         self.waiting_key = true;

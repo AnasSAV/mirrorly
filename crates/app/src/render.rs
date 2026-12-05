@@ -115,10 +115,10 @@ pub struct Scene<'a> {
     pub picture: Option<(&'a ID3D11Texture2D, u32)>,
     /// Where the picture goes, in back-buffer pixels.
     pub view: Rect,
-    /// Fraction of the texture that is real content (the rest is encoder
-    /// padding and decoder alignment).
-    pub uv_max: (f32, f32),
-    /// How the picture is turned on screen.
+    /// The part of the texture that is real content, (u0, v0, u1, v1) (the
+    /// rest is encoder padding and decoder alignment).
+    pub uv: [f32; 4],
+    /// How the source picture is turned on screen.
     pub rotation: Rotation,
     /// Radius of the screen's rounded corners, pixels.
     pub corner_radius: f64,
@@ -255,10 +255,11 @@ impl Renderer {
 
             if let Some((tex, index)) = scene.picture {
                 let (y, uv) = self.srv_pair(tex, index)?;
-                // Each displayed corner samples the panel point it shows.
+                // Each displayed corner samples the source point it shows.
+                let [u0, v0, u1, v1] = scene.uv;
                 let uvs = DISPLAY_CORNERS.map(|(u, v)| {
                     let (x, y) = scene.rotation.picture_to_panel(u, v);
-                    (x as f32 * scene.uv_max.0, y as f32 * scene.uv_max.1)
+                    (u0 + x as f32 * (u1 - u0), v0 + y as f32 * (v1 - v0))
                 });
                 let v = scene.view;
                 let rect = [v.x as f32, v.y as f32, v.w as f32, v.h as f32];
