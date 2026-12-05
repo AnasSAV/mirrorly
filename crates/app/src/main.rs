@@ -170,6 +170,8 @@ enum UserEvent {
     DisplaySetup(Result<bool, String>),
     /// A screenshot or recording was saved (what to say), or not.
     Saved(Result<String, String>),
+    /// The stream's picture changed shape (present thread).
+    Geometry,
 }
 
 /// Probe taps: count, pause before each (screen must be still), hold.
@@ -226,6 +228,8 @@ struct App {
     phone: Option<String>,
     link: Option<&'static str>,
     size_level: usize,
+    /// The picture shape (as displayed) the window was last sized for.
+    sized_for: Option<(f64, f64)>,
     /// Hover bar: a window of its own above the screen, shown while the
     /// pointer is over the mirror or the bar.
     bar: Option<bar::Bar>,
@@ -355,12 +359,22 @@ impl App {
             None => None,
         };
         self.shared.overlay.store(self.args.overlay, Relaxed);
+        let geometry_proxy = self.proxy.clone();
         self.threads.push(present::spawn(
             present::SendRenderer(renderer),
             self.slot.clone(),
             self.shared.clone(),
             lock.clone(),
-            present::PresentOpts { vsync: self.args.vsync, dot_radius: 14.0 * dpi, dpi_scale: dpi as f32, csv, qpc_to_us },
+            present::PresentOpts {
+                vsync: self.args.vsync,
+                dot_radius: 14.0 * dpi,
+                dpi_scale: dpi as f32,
+                csv,
+                qpc_to_us,
+                geometry_changed: Box::new(move || {
+                    let _ = geometry_proxy.send_event(UserEvent::Geometry);
+                }),
+            },
             now_us,
         )?);
 
@@ -437,12 +451,23 @@ impl App {
             let v = self.shared.view.lock().unwrap();
             (v.content(), v.bezel)
         };
+        self.sized_for = Some((cw, ch));
         let f = SIZES[self.size_level];
         let r = input::geom::fit(mw * f - 2.0 * b, mh * f - 2.0 * b, cw, ch);
         let _ = w.request_inner_size(PhysicalSize::new(
             (r.w + 2.0 * b).round() as u32,
             (r.h + 2.0 * b).round() as u32,
         ));
+    }
+
+    /// Resize only if the picture's displayed shape differs from what the
+    /// window was last sized for (a new device or stream shape), so a
+    /// reconnect of the same device keeps the window as it is.
+    fn fit_to_picture(&mut self) {
+        let content = self.shared.view.lock().unwrap().content();
+        if self.sized_for != Some(content) {
+            self.apply_size();
+        }
     }
 
     /// Ask Windows 11 to round the window's corners. (A window clip region
@@ -591,12 +616,19 @@ impl App {
             self.toast("Nothing to capture yet", 2.0);
             return;
         };
-        let (screen, rotation) = {
+        // The visible picture, as the view shows it. Inferred from this
+        // frame's own size, not the shared view's (which may lag a frame).
+        let coded = (frame.picture.width, frame.picture.height);
+        let (rect, rotation) = {
             let v = self.shared.view.lock().unwrap();
-            (v.screen, v.rotation)
+            let rect = input::geom::Source::infer(v.screen, coded, v.landscape_turn).and_then(|s| s.nv12_rect(coded));
+            (rect, v.rotation)
         };
-        let (w, h) = (screen.0.min(frame.picture.width) & !1, screen.1.min(frame.picture.height) & !1);
-        let picture = match self.read_back(&frame.picture, w, h) {
+        let Some(rect) = rect else {
+            self.toast("Nothing to capture yet", 2.0);
+            return;
+        };
+        let picture = match self.read_back(&frame.picture, rect) {
             Ok(p) => p,
             Err(e) => {
                 tracing::warn!("screenshot: {e:#}");
@@ -613,8 +645,20 @@ impl App {
         });
     }
 
-    /// The top-left `w` x `h` of a decoded picture, read back as NV12.
-    fn read_back(&self, pic: &video::DecodedPicture, w: u32, h: u32) -> Result<record::Nv12> {
+    /// A rectangle of a decoded picture (even origin and size), read back as
+    /// NV12.
+    fn read_back(&self, pic: &video::DecodedPicture, rect: input::geom::PixelRect) -> Result<record::Nv12> {
+        let input::geom::PixelRect { x, y, w, h } = rect;
+        anyhow::ensure!(
+            x % 2 == 0 && y % 2 == 0 && w % 2 == 0 && h % 2 == 0 && w > 0 && h > 0,
+            "read-back rectangle {rect:?} is not NV12-aligned"
+        );
+        anyhow::ensure!(
+            x + w <= pic.tex_width && y + h <= pic.tex_height,
+            "read-back rectangle {rect:?} is outside the {}x{} texture",
+            pic.tex_width,
+            pic.tex_height
+        );
         use windows::Win32::Graphics::{
             Direct3D11::{D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING},
             Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC},
@@ -637,7 +681,7 @@ impl App {
             device.CreateTexture2D(&desc, None, Some(&mut staging))?;
             let staging = staging.context("staging texture")?;
             // The decoder's texture array: one subresource per slice.
-            let area = D3D11_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 };
+            let area = D3D11_BOX { left: x, top: y, front: 0, right: x + w, bottom: y + h, back: 1 };
             ctx.CopySubresourceRegion(&staging, 0, 0, 0, 0, &pic.texture, pic.index, Some(&area));
             let mut map = D3D11_MAPPED_SUBRESOURCE::default();
             ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
@@ -706,12 +750,14 @@ impl App {
             self.toast("Connect your iPhone first", 3.0);
             return;
         }
-        let (screen, rotation) = {
+        // The stream's visible picture (the SPS is cropped to it); the
+        // panel's size until the first frame says otherwise.
+        let (size, rotation) = {
             let v = self.shared.view.lock().unwrap();
-            (v.screen, v.rotation)
+            (v.source().map_or(v.screen, |s| s.size()), v.rotation)
         };
         let proxy = self.proxy.clone();
-        let started = record::start(screen.0, screen.1, rotation, move |r| {
+        let started = record::start(size.0, size.1, rotation, move |r| {
             let r = r
                 .map(|(_, secs)| format!("Recording saved ({}:{:02}) to Videos › Mirrorly", secs as u64 / 60, secs as u64 % 60))
                 .map_err(|e| format!("recording: {e:#}"));
@@ -1099,6 +1145,74 @@ impl App {
         self.slot.request_redraw();
     }
 
+    /// The stream's picture changed shape: fit the window, drop touches made
+    /// under the old mapping, and end a recording that can't take the new
+    /// size (its file holds one picture size).
+    fn geometry_changed(&mut self) {
+        let size = self.shared.view.lock().unwrap().source().map(|s| s.size());
+        tracing::info!("picture shape changed: {}", self.shared.view.lock().unwrap().describe());
+        if let (Some(rec), Some(size)) = (&self.recording, size)
+            && rec.size != size
+        {
+            tracing::info!("recording ends: the picture went from {:?} to {size:?}", rec.size);
+            self.stop_recording();
+            self.toast("The picture changed shape: recording saved up to here", 4.0);
+        }
+        // The view follows the device against the new stream's turn.
+        self.shared.view.lock().unwrap().follow_device();
+        self.release_all();
+        self.fit_to_picture();
+        self.slot.request_redraw();
+    }
+
+    /// The device turned (SpringBoard). Turn the view so the picture is
+    /// upright and touches land as the device's interface is turned. F12
+    /// still overrides until the next turn.
+    fn device_turned(&mut self, o: device::orientation::Orientation) {
+        let (turned, desc) = {
+            let mut v = self.shared.view.lock().unwrap();
+            v.device_turn = Some(o.panel_turn());
+            (v.follow_device(), v.describe())
+        };
+        if turned {
+            tracing::info!("view follows the device ({o:?}): {desc}");
+            self.release_all();
+            self.apply_size();
+            self.slot.request_redraw();
+        }
+    }
+
+    /// F8: the other way round for a stream whose raster is turned from the
+    /// panel (an iPad sending landscape). Only touches move: the picture
+    /// stays as it is. Nothing tells which way the stream is turned, so if
+    /// taps land in the wrong place, this is the fix.
+    ///
+    /// When the device reports its orientation, touches follow that
+    /// instead, so this turns the picture: use it if the picture is the
+    /// wrong way round while taps land right.
+    fn cycle_touch_turn(&mut self) {
+        let (turn, applies, following) = {
+            let mut v = self.shared.view.lock().unwrap();
+            v.landscape_turn = v.landscape_turn.next();
+            let applies = v.source().is_some_and(|s| s.turn != input::geom::Rotation::R0);
+            let following = v.device_turn.is_some();
+            v.follow_device();
+            (v.landscape_turn, applies, following)
+        };
+        tracing::info!("landscape stream turn now {}° (applies to this stream: {applies}, following the device: {following})", turn.degrees());
+        self.release_all();
+        if following {
+            self.apply_size();
+            self.slot.request_redraw();
+        }
+        let text = match (applies, following) {
+            (false, _) => "Only changes anything for a turned stream".to_string(),
+            (true, true) => format!("Picture turned (stream turn {}°)", turn.degrees()),
+            (true, false) => format!("Touch mapping turned to {}°", turn.degrees()),
+        };
+        self.toast(text, 2.0);
+    }
+
     fn toggle_fullscreen(&mut self) {
         if let Some(w) = self.window.clone() {
             let full = w.fullscreen().is_some();
@@ -1150,7 +1264,7 @@ impl App {
     fn app_switcher(&self) -> HidEvent {
         let v = self.shared.view.lock().unwrap();
         let travel = if v.is_tablet() { 0.45 } else { 0.30 };
-        HidEvent::AppSwitcher { side: v.rotation.bottom_side(), travel }
+        HidEvent::AppSwitcher { side: v.bottom_side(), travel }
     }
 
     /// Lift everything the phone thinks is held (focus loss, disconnect).
@@ -1169,7 +1283,7 @@ impl App {
         let v = self.shared.view.lock().unwrap();
         let m = v.mapper();
         // Home / App Switcher swipes start at the bottom of what is shown.
-        (m, v.rotation.bottom_side())
+        (m, v.bottom_side())
     }
 
     /// The hover bar's controls, in its own client pixels.
@@ -1399,6 +1513,10 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 return;
             }
+            UserEvent::Geometry => {
+                self.geometry_changed();
+                return;
+            }
             UserEvent::Phones(list) => {
                 self.shared.chrome.lock().unwrap().phones = list;
                 self.update_hover();
@@ -1427,20 +1545,18 @@ impl ApplicationHandler<UserEvent> for App {
         match ev {
             DeviceEvent::Status(_) => {}
             DeviceEvent::Clipboard(c) => self.clipboard(c),
+            DeviceEvent::Orientation(o) => self.device_turned(o),
             DeviceEvent::Connected(info) => {
                 // First connection done: the welcome checklist retires.
                 if self.shared.chrome.lock().unwrap().welcome.take().is_some() {
                     onboarding::mark_done();
                 }
-                let screen_changed = {
-                    let mut v = self.shared.view.lock().unwrap();
-                    let changed = v.screen != (info.screen_w, info.screen_h);
-                    v.screen = (info.screen_w, info.screen_h);
-                    changed
-                };
-                if screen_changed {
-                    self.apply_size();
-                }
+                // The sink set the panel when the session started (so this
+                // can't tell by comparing); size for it unless the window
+                // already fits. The first frame may refine it (Geometry).
+                self.shared.view.lock().unwrap().screen = (info.screen_w, info.screen_h);
+                self.fit_to_picture();
+                tracing::info!("connected to a {}: {}", info.product_type, self.shared.view.lock().unwrap().describe());
                 let link = match info.transport {
                     device::Transport::Usb => "USB",
                     device::Transport::Wifi => "Wi-Fi",
@@ -1622,6 +1738,7 @@ impl ApplicationHandler<UserEvent> for App {
                     KeyCode::F5 => Some("volup"),
                     KeyCode::F6 => Some("screenshot"),
                     KeyCode::F7 => Some("record"),
+                    KeyCode::F8 => Some("touch-turn"),
                     KeyCode::F9 => Some("probe"),
                     KeyCode::F10 => Some("stats"),
                     KeyCode::F11 => Some("fullscreen"),
@@ -1645,6 +1762,7 @@ impl ApplicationHandler<UserEvent> for App {
                             "volup" => self.send(HidEvent::Button { button: Button::VolumeUp }),
                             "screenshot" => self.screenshot(),
                             "record" => self.toggle_recording(),
+                            "touch-turn" => self.cycle_touch_turn(),
                             "probe" => self.start_probe(),
                             "stats" => {
                                 let on = !self.shared.overlay.load(Relaxed);
@@ -1889,6 +2007,7 @@ fn main() -> Result<()> {
         phone: None,
         link: None,
         size_level: DEFAULT_SIZE,
+        sized_for: None,
         bar: None,
         bar_cursor: None,
         hide_bar_at: None,

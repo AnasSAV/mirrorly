@@ -24,7 +24,9 @@ use crate::{
     ddi,
     feedback::{self, Feedback, RctlMode},
     hid::{self, HidStats, Indigo, Stamped, Uhs},
-    media, wifi,
+    media,
+    orientation::{self, Orientation},
+    wifi,
 };
 
 const DISPLAY_SERVICE: &str = "com.apple.coredevice.displayservice";
@@ -56,6 +58,9 @@ pub enum DeviceEvent {
     Disconnected(String),
     /// File transfer through the iPhone's clipboard.
     Clipboard(ClipEvent),
+    /// The device's interface turned (sent once when the session starts,
+    /// usually before `Connected`, then on each change).
+    Orientation(Orientation),
 }
 
 /// Start of the reason given when the device's iOS is older than 27.
@@ -311,6 +316,17 @@ async fn run_once<S: MediaSink>(
     sink.session_started(&info, keyframes.clone());
     let (cancel_tx, cancel_rx) = oneshot::channel();
     let mut rx_task = tokio::spawn(rx_loop(sink, m.video.clone(), fb.clone(), opts.now_us, cancel_rx));
+    // Which way the device is turned, so the view can follow; on its own
+    // connection through the tunnel. Started with the stream rather than
+    // after input is up, so the first reading usually comes before the
+    // first frame (measured: started after Connected, it came ~0.5 s after,
+    // and the first frames showed the previous device's or session's turn).
+    let orientation_task = {
+        let ev = events.clone();
+        tokio::spawn(orientation::watch(tunnel.adapter.clone(), tunnel.handshake.clone(), move |o| {
+            ev(DeviceEvent::Orientation(o))
+        }))
+    };
 
     let hid = connect_hid(&mut tunnel, opts.hid_settle).await;
     let (sink, reason) = match hid {
@@ -392,6 +408,7 @@ async fn run_once<S: MediaSink>(
             ended
         }
     };
+    orientation_task.abort();
     let mut sink = sink;
     sink.session_ended();
 

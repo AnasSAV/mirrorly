@@ -51,7 +51,7 @@ impl Welcome {
 fn step_for(ev: &DeviceEvent) -> Option<usize> {
     match ev {
         DeviceEvent::Connected(_) => Some(3),
-        DeviceEvent::Clipboard(_) => None,
+        DeviceEvent::Clipboard(_) | DeviceEvent::Orientation(_) => None,
         DeviceEvent::Disconnected(r)
             if r == device::USER_DISCONNECT || r.contains(device::conn::SEVERAL_ON_USB) || r.starts_with(device::NEEDS_27) =>
         {
