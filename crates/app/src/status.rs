@@ -24,6 +24,10 @@ pub fn describe(ev: &DeviceEvent) -> Option<Page> {
         DeviceEvent::Disconnected(reason) if reason.contains(device::conn::SEVERAL_ON_USB) => {
             Some(page("Choose an iPhone", "More than one iPhone is plugged in. Pick the one to mirror."))
         }
+        DeviceEvent::Disconnected(reason) if reason.contains(device::conn::IN_ANOTHER_WINDOW) => Some(page(
+            "Open in another window",
+            "Another Mirrorly window is mirroring this iPhone. Use that window, or pick another iPhone here.",
+        )),
         DeviceEvent::Disconnected(reason) => Some(problem(reason)),
     }
 }
@@ -141,6 +145,7 @@ mod tests {
             "Connect your iPhone"
         );
         assert_eq!(title(d("something unexpected")), "Reconnecting…");
+        assert_eq!(title(d(&format!("this iPhone {}", device::conn::IN_ANOTHER_WINDOW))), "Open in another window");
     }
 
     #[test]

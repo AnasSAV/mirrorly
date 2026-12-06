@@ -6,7 +6,7 @@
 
 use std::{future::Future, pin::Pin, time::Instant};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use idevice::{
     Idevice, IdeviceError, IdeviceService,
     core_device_proxy::CoreDeviceProxy,
@@ -58,26 +58,52 @@ pub fn valid_udid(udid: &str) -> bool {
     (1..=64).contains(&udid.len()) && udid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
-/// The USB-attached device to use: the chosen one (`target`), or the only
-/// one plugged in.
-pub async fn usb_device_for(target: Option<&str>) -> Result<UsbmuxdDevice> {
-    let usb = usb_devices().await?;
-    match target {
-        Some(udid) => usb
-            .into_iter()
-            .find(|d| d.udid == udid)
-            .ok_or_else(|| anyhow!("no iPhone on USB: the chosen iPhone is not plugged in")),
-        None => match usb.len() {
-            0 => bail!("no iPhone on USB: plug it in, unlock it and tap Trust"),
-            1 => Ok(usb.into_iter().next().unwrap()),
-            n => bail!("{n} {SEVERAL_ON_USB}"),
+/// Said when the chosen device is mirrored in another Mirrorly window.
+pub const IN_ANOTHER_WINDOW: &str = "is open in another Mirrorly window";
+
+/// Which of the USB-attached devices (`usb`, by id) to use: the chosen one
+/// (`target`), or the only one plugged in. Devices another window holds
+/// (`taken`) don't count; when several are left, the one this window
+/// already holds (`held`) wins.
+pub fn pick_usb<'a>(
+    usb: &'a [String],
+    target: Option<&str>,
+    held: Option<&str>,
+    taken: impl Fn(&str) -> bool,
+) -> Result<&'a str> {
+    if let Some(udid) = target {
+        let Some(d) = usb.iter().find(|d| *d == udid) else {
+            bail!("no iPhone on USB: the chosen iPhone is not plugged in");
+        };
+        if taken(d) {
+            bail!("this iPhone {IN_ANOTHER_WINDOW}");
+        }
+        return Ok(d);
+    }
+    let free: Vec<&String> = usb.iter().filter(|d| !taken(d)).collect();
+    match free.len() {
+        0 if !usb.is_empty() => bail!("no iPhone on USB that isn't already open in another Mirrorly window"),
+        0 => bail!("no iPhone on USB: plug it in, unlock it and tap Trust"),
+        1 => Ok(free[0]),
+        n => match free.iter().find(|d| Some(d.as_str()) == held) {
+            Some(d) => Ok(d),
+            None => bail!("{n} {SEVERAL_ON_USB}"),
         },
     }
 }
 
+/// The USB-attached device to use (see `pick_usb`), skipping devices other
+/// Mirrorly windows hold.
+pub async fn usb_device_for(target: Option<&str>, held: Option<&str>) -> Result<UsbmuxdDevice> {
+    let usb = usb_devices().await?;
+    let ids: Vec<String> = usb.iter().map(|d| d.udid.clone()).collect();
+    let pick = pick_usb(&ids, target, held, crate::claim::elsewhere)?.to_string();
+    Ok(usb.into_iter().find(|d| d.udid == pick).expect("picked from this list"))
+}
+
 /// The single USB-attached device, or an error explaining what is wrong.
 pub async fn usb_device() -> Result<UsbmuxdDevice> {
-    usb_device_for(None).await
+    usb_device_for(None, None).await
 }
 
 /// `IdeviceProvider` over usbmuxd whose sockets all have TCP_NODELAY set.
@@ -188,5 +214,39 @@ mod tests {
         for bad in ["", "..\\..\\canary", "C:\\Temp\\x", "\\\\host\\share\\x", "a/b", "id.plist", &long] {
             assert!(!valid_udid(bad), "{bad}");
         }
+    }
+
+    fn ids(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn picks_the_only_free_device() {
+        let none = |_: &str| false;
+        assert_eq!(pick_usb(&ids(&["a"]), None, None, none).unwrap(), "a");
+        // The other is in another window: this one is the only choice.
+        assert_eq!(pick_usb(&ids(&["a", "b"]), None, None, |d| d == "a").unwrap(), "b");
+        let e = pick_usb(&ids(&["a", "b"]), None, None, none).unwrap_err().to_string();
+        assert!(e.contains(SEVERAL_ON_USB), "{e}");
+        // Several, but this window already has one of them.
+        assert_eq!(pick_usb(&ids(&["a", "b"]), None, Some("b"), none).unwrap(), "b");
+    }
+
+    #[test]
+    fn nothing_free_is_not_a_choice() {
+        let e = pick_usb(&ids(&[]), None, None, |_| false).unwrap_err().to_string();
+        assert!(e.contains("no iPhone on USB"), "{e}");
+        let e = pick_usb(&ids(&["a"]), None, None, |_| true).unwrap_err().to_string();
+        assert!(e.contains("no iPhone on USB"), "falls back to Wi-Fi: {e}");
+        assert!(!e.contains(IN_ANOTHER_WINDOW), "{e}");
+    }
+
+    #[test]
+    fn the_chosen_device() {
+        assert_eq!(pick_usb(&ids(&["a", "b"]), Some("b"), None, |_| false).unwrap(), "b");
+        let e = pick_usb(&ids(&["a"]), Some("b"), None, |_| false).unwrap_err().to_string();
+        assert!(e.contains("not plugged in"), "{e}");
+        let e = pick_usb(&ids(&["a", "b"]), Some("b"), None, |d| d == "b").unwrap_err().to_string();
+        assert!(e.contains(IN_ANOTHER_WINDOW), "{e}");
     }
 }

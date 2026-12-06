@@ -169,7 +169,7 @@ flowchart LR
 | **Drag up from the very bottom edge** | Go Home (pause before letting go for the App Switcher); works in landscape too |
 | **Drag down from the top edge** | Notification Center (left) or Control Center (right) |
 | **Right-click** | Go Home |
-| **Point at the window** | Show the bar: Home, App Switcher, Rotate, Disconnect, Screenshot, Record and the settings gear on the left, copied files in the middle, window buttons on the right |
+| **Point at the window** | Show the bar: Home, App Switcher, Rotate, Disconnect, Screenshot, Record, New window (when another device has no window) and the settings gear on the left, copied files in the middle, window buttons on the right |
 | **Right-click the bar** | Settings (also the gear on the bar) |
 | **Drag the bar** | Move the window |
 | **Ctrl + wheel** or the **green button** | Make the window bigger or smaller |
@@ -211,11 +211,29 @@ The disconnected screen lists every iPhone Mirrorly knows:
 | 🟢 **Plugged in** | connected by cable; click it to mirror over USB |
 | **Wi-Fi, when nearby** | connected to this PC before; click it to find it on your network |
 | **Forget** | remove its Wi-Fi pairing (plug it in again to use it) |
+| **Open in another window** | another Mirrorly window is mirroring it; click it to go there |
+| **New window** button | mirror it in a window of its own, beside this one |
 
 To use **another iPhone**, disconnect, plug the other one in and click it.
 The first time, unlock it, tap **Trust** and turn on Developer Mode, just
 like the first phone. If two iPhones are plugged in at once, Mirrorly asks
 which one to mirror.
+
+### Several at once
+
+To mirror an iPhone and an iPad (or two iPhones) side by side, click the
+**New window** button on the bar. It shows while a device in the list has no
+window; with several, it asks which. The same choice is in the settings menu
+(**Mirror in a new window**), and each row of the list has a **New window**
+button. Each device gets a window of its own, and a
+device is only ever mirrored in one window: the others skip it, and its row
+in their list takes you to its window. Starting Mirrorly again brings the
+window you already have forward; `Mirrorly.exe --device <UDID>` opens one for
+that device.
+
+Copies made on the PC go to every device that's connected. A copy made on one
+device doesn't pass through Mirrorly to the other (it might be a password).
+The iPad display can be on in one window at a time.
 
 ## Drag and drop files
 

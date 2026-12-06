@@ -102,6 +102,8 @@ pub struct BarState {
     pub display: bool,
     /// Recording the screen: the record button is a red stop button.
     pub recording: bool,
+    /// A listed device has no window: offer to open one.
+    pub new_window: bool,
     /// Windows is in light mode.
     pub light: bool,
 }
@@ -176,6 +178,7 @@ const GLYPH_SCREENSHOT: &str = "\u{E722}";
 const GLYPH_RECORD: &str = "\u{E7C8}";
 const GLYPH_STOP: &str = "\u{E71A}";
 const GLYPH_SETTINGS: &str = "\u{E713}";
+const GLYPH_NEW_WINDOW: &str = "\u{E8A7}";
 
 fn rgba(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r, g, b, a }
@@ -308,9 +311,9 @@ impl Bar {
     }
 
     /// The bar's controls, in its client pixels.
-    pub fn toolbar(&self, shelf: bool, display: bool) -> Toolbar {
+    pub fn toolbar(&self, shelf: bool, display: bool, new_window: bool) -> Toolbar {
         let w = self.size.0.max(1) as f64;
-        layout::toolbar(Rect { x: 0.0, y: 0.0, w, h: self.height() }, self.scale, shelf, display)
+        layout::toolbar(Rect { x: 0.0, y: 0.0, w, h: self.height() }, self.scale, shelf, display, new_window)
     }
 
     /// Sit above the mirror window whose client area is `client` (screen
@@ -467,7 +470,7 @@ impl Bar {
     fn draw(&mut self, st: &BarState) -> Result<()> {
         let s = self.scale;
         let (w, h) = (self.size.0 as f64, self.size.1 as f64);
-        let t = self.toolbar(st.shelf.is_some(), st.display);
+        let t = self.toolbar(st.shelf.is_some(), st.display, st.new_window);
         let theme = crate::theme::of(st.light);
         unsafe {
             let bounds = RECT { left: 0, top: 0, right: self.size.0, bottom: self.size.1 };
@@ -521,6 +524,7 @@ impl Bar {
                     Control::Record if st.recording => GLYPH_STOP,
                     Control::Record => GLYPH_RECORD,
                     Control::Settings => GLYPH_SETTINGS,
+                    Control::OpenWindow => GLYPH_NEW_WINDOW,
                     _ => GLYPH_ROTATE,
                 };
                 let f = self.fonts.icons.clone();
@@ -602,6 +606,12 @@ pub fn state_of(c: &crate::state::Chrome, hover: Option<Control>, display: bool,
         disconnected: c.disconnected,
         display,
         recording,
+        new_window: new_window_offered(&c.phones),
         light: c.theme.light,
     }
+}
+
+/// Whether a listed device has no window yet (the bar then offers one).
+pub fn new_window_offered(phones: &[device::phones::Phone]) -> bool {
+    phones.iter().any(|p| !p.here && !p.elsewhere)
 }

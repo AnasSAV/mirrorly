@@ -3,6 +3,7 @@
 //! execution, and reconnect. Everything runs on one dedicated network thread.
 
 pub mod amds;
+pub mod claim;
 pub mod clipboard;
 pub mod conn;
 pub mod docs;

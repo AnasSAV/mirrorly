@@ -1,9 +1,10 @@
 //! The settings menu: the gear button on the bar, or a right-click on the
-//! bar. For now it holds one choice: which app on the phone keeps the
-//! documents dropped on it (iOS only lets other programs save into apps
-//! that share files with a computer, see `device::docs`).
+//! bar. It holds which app on the phone keeps the documents dropped on it
+//! (iOS only lets other programs save into apps that share files with a
+//! computer, see `device::docs`), and opens other devices in windows of
+//! their own.
 
-use device::docs::Host;
+use device::{docs::Host, phones::Phone};
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, POINT, WPARAM},
@@ -22,10 +23,13 @@ pub enum Choice {
     /// Let Mirrorly pick (VLC or Chrome first).
     Automatic,
     App(Host),
+    /// Mirror this device in a new window.
+    NewWindow(Phone),
 }
 
 const CMD_AUTO: i32 = 1;
 const CMD_APP: i32 = 100;
+const CMD_WINDOW: i32 = 1000;
 
 /// Which item is ticked: `None` for Automatic, or the app's index. A chosen
 /// app this phone doesn't have counts as Automatic here.
@@ -34,8 +38,9 @@ fn ticked(apps: &[Host], chosen: Option<&str>) -> Option<usize> {
 }
 
 /// Show the menu at the pointer and return the pick. `apps` is `None`
-/// while no phone is connected.
-pub fn show(hwnd: isize, apps: Option<&[Host]>, chosen: Option<&str>) -> Option<Choice> {
+/// while no phone is connected; `others` are the devices that could be
+/// mirrored in a new window.
+pub fn show(hwnd: isize, apps: Option<&[Host]>, chosen: Option<&str>, others: &[Phone]) -> Option<Choice> {
     let hwnd = HWND(hwnd as _);
     unsafe {
         let m = CreatePopupMenu().ok()?;
@@ -59,6 +64,13 @@ pub fn show(hwnd: isize, apps: Option<&[Host]>, chosen: Option<&str>) -> Option<
                 note("Only apps that share files with a computer can be listed.");
             }
         }
+        if !others.is_empty() {
+            let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
+            note("Mirror in a new window:");
+            for (i, p) in others.iter().enumerate() {
+                add(MF_STRING, CMD_WINDOW + i as i32, &format!("    {}", p.name));
+            }
+        }
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         // Without this the menu stays open when clicking elsewhere.
@@ -68,9 +80,29 @@ pub fn show(hwnd: isize, apps: Option<&[Host]>, chosen: Option<&str>) -> Option<
         let _ = DestroyMenu(m);
         match cmd.0 {
             CMD_AUTO => Some(Choice::Automatic),
+            n if n >= CMD_WINDOW => others.get((n - CMD_WINDOW) as usize).cloned().map(Choice::NewWindow),
             n if n >= CMD_APP => apps?.get((n - CMD_APP) as usize).cloned().map(Choice::App),
             _ => None,
         }
+    }
+}
+
+/// Which of `phones` to mirror in a new window: a menu at the pointer.
+pub fn pick_device(hwnd: isize, phones: &[Phone]) -> Option<Phone> {
+    let hwnd = HWND(hwnd as _);
+    unsafe {
+        let m = CreatePopupMenu().ok()?;
+        let _ = AppendMenuW(m, MF_STRING | MF_GRAYED, 0, &HSTRING::from("Mirror in a new window:"));
+        for (i, p) in phones.iter().enumerate() {
+            let _ = AppendMenuW(m, MF_STRING, (CMD_WINDOW + i as i32) as usize, &HSTRING::from(format!("    {}", p.name)));
+        }
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, pt.x, pt.y, None, hwnd, None);
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(m);
+        (cmd.0 >= CMD_WINDOW).then(|| phones.get((cmd.0 - CMD_WINDOW) as usize).cloned()).flatten()
     }
 }
 

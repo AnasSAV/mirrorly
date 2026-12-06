@@ -24,6 +24,10 @@ pub struct Phone {
     pub usb: bool,
     /// Has a Wi-Fi pairing (can be forgotten).
     pub remembered: bool,
+    /// Mirrored in this window.
+    pub here: bool,
+    /// Mirrored in another Mirrorly window.
+    pub elsewhere: bool,
 }
 
 /// Watch for iPhones; `on_change` gets the full list whenever it changes
@@ -58,6 +62,8 @@ async fn scan(names: &mut HashMap<String, (String, String)>) -> Vec<Phone> {
             name: i.name,
             ios_version: i.ios_version,
             remembered: true,
+            here: false,
+            elsewhere: false,
         })
         .collect();
     for dev in &usb {
@@ -69,7 +75,19 @@ async fn scan(names: &mut HashMap<String, (String, String)>) -> Vec<Phone> {
             names.insert(dev.udid.clone(), found);
         }
         let (name, ios_version) = names[&dev.udid].clone();
-        phones.push(Phone { udid: dev.udid.clone(), name, ios_version, usb: true, remembered: false });
+        phones.push(Phone {
+            udid: dev.udid.clone(),
+            name,
+            ios_version,
+            usb: true,
+            remembered: false,
+            here: false,
+            elsewhere: false,
+        });
+    }
+    for p in &mut phones {
+        p.here = crate::claim::held_here(&p.udid);
+        p.elsewhere = crate::claim::elsewhere(&p.udid);
     }
     // Plugged in first, then by name.
     phones.sort_by(|a, b| b.usb.cmp(&a.usb).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
