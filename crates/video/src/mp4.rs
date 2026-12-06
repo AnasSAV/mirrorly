@@ -194,6 +194,21 @@ pub fn crop_sps(nal: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// The coded picture size an SPS declares (without sub-layers, as the
+/// phone's are).
+pub fn sps_coded_size(nal: &[u8]) -> Option<(u32, u32)> {
+    let r = rbsp(nal.get(2..)?);
+    if (r.first()? >> 1) & 7 != 0 {
+        return None;
+    }
+    let mut b = Bits { data: &r, pos: 13 * 8 };
+    b.ue()?;
+    if b.ue()? == 3 {
+        b.bit()?;
+    }
+    Some((b.ue()?, b.ue()?))
+}
+
 impl Bits<'_> {
     fn bit(&mut self) -> Option<u32> {
         let byte = *self.data.get(self.pos / 8)?;
@@ -322,6 +337,10 @@ pub struct Mp4Writer {
     /// with its unwrapped value.
     start_us: Option<u64>,
     last_rtp: Option<(u32, u64)>,
+    /// The stream's coded size when the file's SPS was taken; a stream that
+    /// changes size ends the file there (one sample entry, one size).
+    coded: Option<(u32, u32)>,
+    ended: bool,
 }
 
 fn bx(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
@@ -377,6 +396,8 @@ impl Mp4Writer {
             rotation,
             start_us: None,
             last_rtp: None,
+            coded: None,
+            ended: false,
         })
     }
 
@@ -389,6 +410,9 @@ impl Mp4Writer {
     /// at `time_us`. Until the first keyframe with its parameter sets,
     /// frames are skipped.
     pub fn write(&mut self, au: &[u8], rtp_ts: u32, time_us: u64, key: bool) -> Result<()> {
+        if self.ended {
+            return Ok(());
+        }
         let nals = nal_units(au);
         for nal in &nals {
             let slot = match nal_type(nal) {
@@ -397,6 +421,21 @@ impl Mp4Writer {
                 NAL_PPS => 2,
                 _ => continue,
             };
+            if slot == 1
+                && let Some(size) = sps_coded_size(nal)
+            {
+                match self.coded {
+                    None => self.coded = Some(size),
+                    Some(first) if first != size => {
+                        // Frames of another size would not decode with the
+                        // file's parameter sets: keep what is good.
+                        tracing::warn!("recording: the stream went from {first:?} to {size:?}; the file ends here");
+                        self.ended = true;
+                        return Ok(());
+                    }
+                    Some(_) => {}
+                }
+            }
             // The first set is the file's (the stream's don't change).
             if self.params[slot].is_none() {
                 let set = match slot {
@@ -629,6 +668,80 @@ mod tests {
             w.samples.push(Sample { offset: 0, size: 1, rtp: i as u64 * 400, arrival_us: *a, key: i == 0 });
         }
         assert_eq!(w.durations(), vec![1500, 1500, 1500, 1500, 1500], "even 60 fps at 90 kHz");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A minimal SPS (no sub-layers, 4:2:0) of a `w` x `h` coded picture.
+    fn sps(w: u32, h: u32) -> Vec<u8> {
+        let mut b = BitWriter::default();
+        for _ in 0..8 {
+            b.bit(0); // vps id, max_sub_layers_minus1, temporal_id_nesting
+        }
+        for _ in 0..12 * 8 {
+            b.bit(0); // profile_tier_level
+        }
+        for v in [0, 1, w, h] {
+            b.ue(v); // sps id, chroma_format_idc, width, height
+        }
+        b.bit(0); // no conformance window
+        b.ue(0);
+        b.ue(0); // bit depths
+        b.bit(1); // stop bit
+        while b.bits % 8 != 0 {
+            b.bit(0);
+        }
+        let mut nal = vec![NAL_SPS << 1, 1];
+        nal.extend_from_slice(&escape(&b.out));
+        nal
+    }
+
+    #[test]
+    fn crops_the_landscape_ipad_stream() {
+        // Observed 2026-12-05: coded 2272x1504, visible (inferred) 2266x1488.
+        let nal = sps(2272, 1504);
+        assert_eq!(sps_coded_size(&nal), Some((2272, 1504)));
+        let cropped = crop_sps(&nal, 2266, 1488).unwrap();
+        assert_eq!(sps_coded_size(&cropped), Some((2272, 1504)));
+        let r = rbsp(&cropped[2..]);
+        let mut b = Bits { data: &r, pos: 13 * 8 };
+        for _ in 0..4 {
+            b.ue().unwrap();
+        }
+        assert_eq!(b.bit(), Some(1), "conformance window");
+        // In chroma samples: 6 columns right, 16 rows bottom.
+        assert_eq!([b.ue(), b.ue(), b.ue(), b.ue()], [Some(0), Some(3), Some(0), Some(8)]);
+        assert_eq!(parse_sps(&cropped).unwrap().chroma_format_idc, 1);
+        // The old bug: the portrait panel size cropped a landscape stream.
+        let wrong = crop_sps(&nal, 1488, 2266).unwrap();
+        let r = rbsp(&wrong[2..]);
+        let mut b = Bits { data: &r, pos: 13 * 8 };
+        for _ in 0..4 {
+            b.ue().unwrap();
+        }
+        b.bit();
+        assert_eq!(b.ue().and(b.ue()), Some((2272 - 1488) / 2));
+    }
+
+    #[test]
+    fn a_stream_that_changes_size_ends_the_file() {
+        let dir = std::env::temp_dir().join(format!("mirrorly-mp4-size-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut w = Mp4Writer::create(&dir.join("t.mp4"), 2266, 1488, 0).unwrap();
+        let au = |sps: &[u8], key: bool| {
+            let mut d = Vec::new();
+            for nal in [&[NAL_VPS << 1, 1, 9][..], sps, &[NAL_PPS << 1, 1, 9][..], &[if key { 19 << 1 } else { 1 << 1 }, 1, 7][..]] {
+                d.extend_from_slice(&[0, 0, 0, 1]);
+                d.extend_from_slice(nal);
+            }
+            d
+        };
+        w.write(&au(&sps(2272, 1504), true), 0, 0, true).unwrap();
+        w.write(&au(&sps(2272, 1504), false), 400, 16_000, false).unwrap();
+        assert_eq!(w.frames(), 2);
+        w.write(&au(&sps(1328, 2896), true), 800, 32_000, true).unwrap();
+        w.write(&au(&sps(1328, 2896), false), 1200, 48_000, false).unwrap();
+        assert_eq!(w.frames(), 2, "nothing of the new size");
+        drop(w);
         std::fs::remove_dir_all(&dir).ok();
     }
 

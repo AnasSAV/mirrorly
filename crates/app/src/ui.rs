@@ -116,6 +116,7 @@ const GLYPH_PHONE: &str = "\u{E8EA}";
 const GLYPH_CHECK: &str = "\u{E73E}";
 const GLYPH_PASTE: &str = "\u{E77F}";
 const GLYPH_DISPLAY: &str = "\u{E7F4}";
+const GLYPH_NEW_WINDOW: &str = "\u{E8A7}";
 
 fn rgba(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r, g, b, a }
@@ -281,10 +282,12 @@ impl Ui {
             Rect { x: view.x + 20.0 * s, y: top + 38.0 * s, w: view.w - 40.0 * s, h: 40.0 * s },
             t.text_soft,
         );
-        for (i, (row, forget)) in crate::layout::picker_rows(view, s, phones.len()).into_iter().enumerate() {
+        for (i, r) in crate::layout::picker_rows(view, s, phones.len()).into_iter().enumerate() {
+            let (row, forget, new_window) = (r.row, r.forget, r.new_window);
             let p = &phones[i];
             let over_row = hover == Some(Control::Phone(i));
             let over_forget = hover == Some(Control::Forget(i));
+            let over_new = hover == Some(Control::NewWindow(i));
             unsafe {
                 let rr = D2D1_ROUNDED_RECT { rect: rect(row), radiusX: (14.0 * s) as f32, radiusY: (14.0 * s) as f32 };
                 self.ctx.FillRoundedRectangle(&rr, self.color(if over_row { t.row_hover } else { t.row }));
@@ -295,10 +298,20 @@ impl Ui {
             let icon = Rect { x: row.x + 10.0 * s, y: row.y, w: 34.0 * s, h: row.h };
             self.text(GLYPH_PHONE, &self.icons, icon, t.accent_ink);
             let text_x = icon.x + icon.w + 8.0 * s;
-            let text_w = forget.x - text_x - 8.0 * s;
+            let text_w = new_window.x - text_x - 8.0 * s;
             self.text(&p.name, &self.chip, Rect { x: text_x, y: row.y + 9.0 * s, w: text_w, h: 22.0 * s }, t.text);
             let how = if p.usb { "Plugged in" } else { "Wi-Fi, when nearby" };
-            let detail = if p.ios_version.is_empty() { how.to_string() } else { format!("iOS {} · {how}", p.ios_version) };
+            let detail = if p.elsewhere {
+                "Open in another window: click to go there".to_string()
+            } else if p.display && !over_new {
+                "This PC's display: click to mirror it anyway".to_string()
+            } else if over_new {
+                "Mirror it in a new window".to_string()
+            } else if p.ios_version.is_empty() {
+                how.to_string()
+            } else {
+                format!("iOS {} · {how}", p.ios_version)
+            };
             let dot = Rect { x: text_x, y: row.y + 33.0 * s, w: 8.0 * s, h: 8.0 * s };
             if p.usb {
                 let e = D2D1_ELLIPSE {
@@ -310,7 +323,17 @@ impl Ui {
             }
             let dx = if p.usb { 13.0 * s } else { 0.0 };
             self.text(&detail, &self.step_detail, Rect { x: text_x + dx, y: row.y + 29.0 * s, w: text_w - dx, h: 20.0 * s }, t.text_soft);
-            if p.remembered {
+            if !p.here && !p.elsewhere {
+                if over_new {
+                    unsafe {
+                        let rr = D2D1_ROUNDED_RECT { rect: rect(new_window), radiusX: (8.0 * s) as f32, radiusY: (8.0 * s) as f32 };
+                        self.ctx.FillRoundedRectangle(&rr, self.color(t.row_hover));
+                    }
+                }
+                let c = if over_new { t.accent_ink } else { t.text_soft };
+                self.text(GLYPH_NEW_WINDOW, &self.icons, new_window, c);
+            }
+            if p.remembered && !p.elsewhere {
                 if over_forget {
                     unsafe {
                         let rr = D2D1_ROUNDED_RECT { rect: rect(forget), radiusX: (8.0 * s) as f32, radiusY: (8.0 * s) as f32 };

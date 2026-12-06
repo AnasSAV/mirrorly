@@ -15,7 +15,7 @@ pub fn starting() -> Page {
 /// What to show for a connection event, if it changes the page.
 pub fn describe(ev: &DeviceEvent) -> Option<Page> {
     match ev {
-        DeviceEvent::Connected(_) | DeviceEvent::Clipboard(_) => None,
+        DeviceEvent::Connected(_) | DeviceEvent::Clipboard(_) | DeviceEvent::Orientation(_) => None,
         DeviceEvent::Status(s) => Some(progress(s)),
         DeviceEvent::Disconnected(reason) if reason == device::USER_DISCONNECT => Some(page(
             "Disconnected",
@@ -24,6 +24,14 @@ pub fn describe(ev: &DeviceEvent) -> Option<Page> {
         DeviceEvent::Disconnected(reason) if reason.contains(device::conn::SEVERAL_ON_USB) => {
             Some(page("Choose an iPhone", "More than one iPhone is plugged in. Pick the one to mirror."))
         }
+        DeviceEvent::Disconnected(reason) if reason.contains(device::conn::IN_ANOTHER_WINDOW) => Some(page(
+            "Open in another window",
+            "Another Mirrorly window is mirroring it. Use that window, or pick another iPhone here.",
+        )),
+        DeviceEvent::Disconnected(reason) if reason.contains(device::conn::SHOWING_DISPLAY) => Some(page(
+            "Your iPad is a display",
+            "It is showing this PC's screen. Pick it to mirror it anyway, or pick another device.",
+        )),
         DeviceEvent::Disconnected(reason) => Some(problem(reason)),
     }
 }
@@ -141,6 +149,7 @@ mod tests {
             "Connect your iPhone"
         );
         assert_eq!(title(d("something unexpected")), "Reconnecting…");
+        assert_eq!(title(d(&format!("this iPhone {}", device::conn::IN_ANOTHER_WINDOW))), "Open in another window");
     }
 
     #[test]

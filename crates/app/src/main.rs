@@ -32,6 +32,7 @@
 mod bar;
 mod drag;
 mod gpu;
+mod instance;
 mod layout;
 mod metrics;
 mod onboarding;
@@ -63,7 +64,7 @@ use input::{Button, HidEvent, gesture::Gesture, keys::hid_usage};
 use video::{D3dLock, FrameSlot};
 use winit::{
     application::ApplicationHandler,
-    dpi::PhysicalSize,
+    dpi::{PhysicalPosition, PhysicalSize},
     event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy},
     keyboard::{KeyCode, PhysicalKey},
@@ -101,6 +102,11 @@ struct Args {
     /// Open a console window and log there instead of the log file.
     #[arg(long)]
     console: bool,
+    /// Mirror this device (its UDID) in a window of its own, beside any
+    /// other Mirrorly windows; if one already mirrors it, bring that one
+    /// forward instead.
+    #[arg(long, value_name = "UDID")]
+    device: Option<String>,
     /// Internal: the one-time iPad display setup, run elevated by Mirrorly
     /// itself (the iPad's resolution, e.g. 2360x1640).
     #[arg(long = "setup-display", hide = true, value_name = "WxH")]
@@ -170,6 +176,8 @@ enum UserEvent {
     DisplaySetup(Result<bool, String>),
     /// A screenshot or recording was saved (what to say), or not.
     Saved(Result<String, String>),
+    /// The stream's picture changed shape (present thread).
+    Geometry,
 }
 
 /// Probe taps: count, pause before each (screen must be still), hold.
@@ -226,6 +234,8 @@ struct App {
     phone: Option<String>,
     link: Option<&'static str>,
     size_level: usize,
+    /// The picture shape (as displayed) the window was last sized for.
+    sized_for: Option<(f64, f64)>,
     /// Hover bar: a window of its own above the screen, shown while the
     /// pointer is over the mirror or the bar.
     bar: Option<bar::Bar>,
@@ -256,6 +266,13 @@ struct App {
     clip_writing: bool,
     /// The iPad as a second monitor, while it is one.
     display: Option<display::DisplaySession>,
+    /// Held while this window has the iPad display (one for the whole PC).
+    display_lock: Option<instance::Named>,
+    /// The iPad being the display, marked so that automatic choice leaves it
+    /// alone; this window goes back to it when the display stops.
+    display_device: Option<(String, instance::Named)>,
+    /// The device this window last connected to.
+    udid: Option<String>,
     /// Its notification-area icon (the window is hidden meanwhile).
     tray: Option<tray::Tray>,
     /// The window stepped aside for the display.
@@ -300,23 +317,31 @@ impl App {
     fn start(&mut self, el: &ActiveEventLoop) -> Result<()> {
         // The iPad's virtual monitor is only on the desktop while it is a
         // display; one left on (crash, power cut) is taken off.
-        if display::monitor_on()
+        // Unless it is another Mirrorly window's iPad display right now.
+        if !instance::display_elsewhere()
+            && display::monitor_on()
             && let Err(e) = display::monitor_off()
         {
             tracing::warn!("{e:#}");
         }
-        let attrs = Window::default_attributes()
+        let mut attrs = Window::default_attributes()
             .with_title("Mirrorly")
             .with_decorations(false)
             .with_resizable(false)
             .with_window_icon(Icon::from_resource(1, None).ok())
             .with_class_name(WINDOW_CLASS)
             .with_inner_size(PhysicalSize::new(400u32, 866u32));
+        // Another Mirrorly window is open: start beside it, not on top.
+        if let Some(r) = instance::other_window(WINDOW_CLASS) {
+            attrs = attrs.with_position(PhysicalPosition::new(r.left + 48, r.top + 48));
+        }
         let window = Arc::new(el.create_window(attrs)?);
         self.hwnd = match window.window_handle()?.as_raw() {
             RawWindowHandle::Win32(h) => h.hwnd.get(),
             _ => anyhow::bail!("not a Win32 window"),
         };
+        // Devices this window claims point other windows here.
+        device::claim::set_window(self.hwnd);
         self.window = Some(window.clone());
         {
             let mut c = self.shared.chrome.lock().unwrap();
@@ -355,12 +380,22 @@ impl App {
             None => None,
         };
         self.shared.overlay.store(self.args.overlay, Relaxed);
+        let geometry_proxy = self.proxy.clone();
         self.threads.push(present::spawn(
             present::SendRenderer(renderer),
             self.slot.clone(),
             self.shared.clone(),
             lock.clone(),
-            present::PresentOpts { vsync: self.args.vsync, dot_radius: 14.0 * dpi, dpi_scale: dpi as f32, csv, qpc_to_us },
+            present::PresentOpts {
+                vsync: self.args.vsync,
+                dot_radius: 14.0 * dpi,
+                dpi_scale: dpi as f32,
+                csv,
+                qpc_to_us,
+                geometry_changed: Box::new(move || {
+                    let _ = geometry_proxy.send_event(UserEvent::Geometry);
+                }),
+            },
             now_us,
         )?);
 
@@ -414,6 +449,7 @@ impl App {
                 rctl,
                 hid_settle: Duration::from_millis(500),
                 now_us,
+                target: self.args.device.clone(),
             },
         )?;
         *decoder_kf.lock().unwrap() = Some(handle.keyframes.clone());
@@ -437,12 +473,23 @@ impl App {
             let v = self.shared.view.lock().unwrap();
             (v.content(), v.bezel)
         };
+        self.sized_for = Some((cw, ch));
         let f = SIZES[self.size_level];
         let r = input::geom::fit(mw * f - 2.0 * b, mh * f - 2.0 * b, cw, ch);
         let _ = w.request_inner_size(PhysicalSize::new(
             (r.w + 2.0 * b).round() as u32,
             (r.h + 2.0 * b).round() as u32,
         ));
+    }
+
+    /// Resize only if the picture's displayed shape differs from what the
+    /// window was last sized for (a new device or stream shape), so a
+    /// reconnect of the same device keeps the window as it is.
+    fn fit_to_picture(&mut self) {
+        let content = self.shared.view.lock().unwrap().content();
+        if self.sized_for != Some(content) {
+            self.apply_size();
+        }
     }
 
     /// Ask Windows 11 to round the window's corners. (A window clip region
@@ -489,6 +536,7 @@ impl App {
             Control::Record => self.toggle_recording(),
             Control::StopDisplay => self.stop_display(),
             Control::Settings => self.settings(),
+            Control::OpenWindow => self.open_another(),
             Control::Power => {
                 let on = self.shared.chrome.lock().unwrap().disconnected;
                 self.set_connected(on);
@@ -496,10 +544,23 @@ impl App {
             Control::Connect => self.set_connected(true),
             Control::Phone(i) => {
                 let phone = self.shared.chrome.lock().unwrap().phones.get(i).cloned();
+                // Open in another window: go there.
+                if let Some(p) = phone.as_ref().filter(|p| p.elsewhere) {
+                    if let Some(hwnd) = device::claim::window_elsewhere(&p.udid) {
+                        instance::bring_forward(hwnd);
+                    }
+                    return;
+                }
                 if let (Some(p), Some(d)) = (phone, &self.device) {
                     tracing::info!("user picks {}", p.name);
                     d.connect_to(Some(p.udid));
                     self.set_connected(true);
+                }
+            }
+            Control::NewWindow(i) => {
+                let phone = self.shared.chrome.lock().unwrap().phones.get(i).cloned();
+                if let Some(p) = phone {
+                    self.open_window(&p);
                 }
             }
             Control::Forget(i) => {
@@ -528,18 +589,22 @@ impl App {
         }
     }
 
-    /// The picker row or Forget button under (x, y), while it is shown.
+    /// The picker row, or its Forget or New window button, under (x, y),
+    /// while it is shown.
     fn picker_at(&self, x: f64, y: f64) -> Option<Control> {
         let c = self.shared.chrome.lock().unwrap();
         if !c.disconnected || c.phones.is_empty() || c.display.is_some() {
             return None;
         }
         let (m, _) = self.mapper();
-        layout::picker_rows(m.view, self.scale(), c.phones.len()).into_iter().enumerate().find_map(|(i, (row, forget))| {
-            if c.phones[i].remembered && layout::inside(forget, x, y) {
+        layout::picker_rows(m.view, self.scale(), c.phones.len()).into_iter().enumerate().find_map(|(i, r)| {
+            let p = &c.phones[i];
+            if p.remembered && !p.elsewhere && layout::inside(r.forget, x, y) {
                 Some(Control::Forget(i))
+            } else if !p.here && !p.elsewhere && layout::inside(r.new_window, x, y) {
+                Some(Control::NewWindow(i))
             } else {
-                layout::inside(row, x, y).then_some(Control::Phone(i))
+                layout::inside(r.row, x, y).then_some(Control::Phone(i))
             }
         })
     }
@@ -591,12 +656,19 @@ impl App {
             self.toast("Nothing to capture yet", 2.0);
             return;
         };
-        let (screen, rotation) = {
+        // The visible picture, as the view shows it. Inferred from this
+        // frame's own size, not the shared view's (which may lag a frame).
+        let coded = (frame.picture.width, frame.picture.height);
+        let (rect, rotation) = {
             let v = self.shared.view.lock().unwrap();
-            (v.screen, v.rotation)
+            let rect = input::geom::Source::infer(v.screen, coded, v.landscape_turn).and_then(|s| s.nv12_rect(coded));
+            (rect, v.rotation)
         };
-        let (w, h) = (screen.0.min(frame.picture.width) & !1, screen.1.min(frame.picture.height) & !1);
-        let picture = match self.read_back(&frame.picture, w, h) {
+        let Some(rect) = rect else {
+            self.toast("Nothing to capture yet", 2.0);
+            return;
+        };
+        let picture = match self.read_back(&frame.picture, rect) {
             Ok(p) => p,
             Err(e) => {
                 tracing::warn!("screenshot: {e:#}");
@@ -613,8 +685,20 @@ impl App {
         });
     }
 
-    /// The top-left `w` x `h` of a decoded picture, read back as NV12.
-    fn read_back(&self, pic: &video::DecodedPicture, w: u32, h: u32) -> Result<record::Nv12> {
+    /// A rectangle of a decoded picture (even origin and size), read back as
+    /// NV12.
+    fn read_back(&self, pic: &video::DecodedPicture, rect: input::geom::PixelRect) -> Result<record::Nv12> {
+        let input::geom::PixelRect { x, y, w, h } = rect;
+        anyhow::ensure!(
+            x % 2 == 0 && y % 2 == 0 && w % 2 == 0 && h % 2 == 0 && w > 0 && h > 0,
+            "read-back rectangle {rect:?} is not NV12-aligned"
+        );
+        anyhow::ensure!(
+            x + w <= pic.tex_width && y + h <= pic.tex_height,
+            "read-back rectangle {rect:?} is outside the {}x{} texture",
+            pic.tex_width,
+            pic.tex_height
+        );
         use windows::Win32::Graphics::{
             Direct3D11::{D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING},
             Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC},
@@ -637,7 +721,7 @@ impl App {
             device.CreateTexture2D(&desc, None, Some(&mut staging))?;
             let staging = staging.context("staging texture")?;
             // The decoder's texture array: one subresource per slice.
-            let area = D3D11_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 };
+            let area = D3D11_BOX { left: x, top: y, front: 0, right: x + w, bottom: y + h, back: 1 };
             ctx.CopySubresourceRegion(&staging, 0, 0, 0, 0, &pic.texture, pic.index, Some(&area));
             let mut map = D3D11_MAPPED_SUBRESOURCE::default();
             ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
@@ -674,10 +758,17 @@ impl App {
     fn show_settings(&mut self) {
         let apps = self.link.and(self.doc_apps.as_deref());
         let chosen = device::docs::chosen();
-        let Some(choice) = settings::show(self.hwnd, apps, chosen.as_deref()) else {
+        // Devices that could have a window of their own.
+        let others: Vec<device::phones::Phone> =
+            self.shared.chrome.lock().unwrap().phones.iter().filter(|p| bar::could_open(p)).cloned().collect();
+        let Some(choice) = settings::show(self.hwnd, apps, chosen.as_deref(), &others) else {
             return;
         };
         let (saved, place) = match &choice {
+            settings::Choice::NewWindow(p) => {
+                self.open_window(p);
+                return;
+            }
             settings::Choice::Automatic => {
                 (device::docs::choose(None), apps.and_then(|a| device::docs::pick(a, None)).map(|h| h.place()))
             }
@@ -696,6 +787,48 @@ impl App {
         }
     }
 
+    /// The bar's new-window button: the one device without a window gets
+    /// one; with several, a menu asks which.
+    fn open_another(&mut self) {
+        let free: Vec<device::phones::Phone> =
+            self.shared.chrome.lock().unwrap().phones.iter().filter(|p| bar::could_open(p)).cloned().collect();
+        let pick = match free.as_slice() {
+            [] => None,
+            [p] => Some(p.clone()),
+            _ => settings::pick_device(self.hwnd, &free),
+        };
+        if let Some(p) = pick {
+            self.open_window(&p);
+        }
+    }
+
+    /// Mirror `phone` in a new Mirrorly window (another copy of Mirrorly,
+    /// with this one's options).
+    fn open_window(&mut self, phone: &device::phones::Phone) {
+        let Ok(exe) = std::env::current_exe() else { return };
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg("--device").arg(&phone.udid);
+        let a = &self.args;
+        for (on, flag) in [(a.vsync, "--vsync"), (a.no_auto_ddi, "--no-auto-ddi"), (a.no_wifi, "--no-wifi")] {
+            if on {
+                cmd.arg(flag);
+            }
+        }
+        let rctl = match a.rctl {
+            Rctl::Pmd3 => "pmd3",
+            Rctl::Idevice => "idevice",
+            Rctl::Off => "off",
+        };
+        cmd.arg("--rctl").arg(rctl);
+        match cmd.spawn() {
+            Ok(_) => tracing::info!("opened a new window for another device"),
+            Err(e) => {
+                tracing::warn!("couldn't open a new window: {e}");
+                self.toast("Couldn't open a new window", 3.0);
+            }
+        }
+    }
+
     /// Start or stop recording the phone's screen (Videos › Mirrorly).
     fn toggle_recording(&mut self) {
         if self.recording.is_some() {
@@ -706,12 +839,14 @@ impl App {
             self.toast("Connect your iPhone first", 3.0);
             return;
         }
-        let (screen, rotation) = {
+        // The stream's visible picture (the SPS is cropped to it); the
+        // panel's size until the first frame says otherwise.
+        let (size, rotation) = {
             let v = self.shared.view.lock().unwrap();
-            (v.screen, v.rotation)
+            (v.source().map_or(v.screen, |s| s.size()), v.rotation)
         };
         let proxy = self.proxy.clone();
-        let started = record::start(screen.0, screen.1, rotation, move |r| {
+        let started = record::start(size.0, size.1, rotation, move |r| {
             let r = r
                 .map(|(_, secs)| format!("Recording saved ({}:{:02}) to Videos › Mirrorly", secs as u64 / 60, secs as u64 % 60))
                 .map_err(|e| format!("recording: {e:#}"));
@@ -759,6 +894,11 @@ impl App {
         if self.display_setup {
             return;
         }
+        // One virtual monitor for the whole PC.
+        if self.display.is_none() && instance::display_elsewhere() {
+            self.toast("The iPad display is on in another Mirrorly window", 4.0);
+            return;
+        }
         // The iPad's own resolution, landscape (the panel is reported portrait).
         let (w, h) = self.shared.view.lock().unwrap().screen;
         // First time: the driver and the firewall rule, as administrator.
@@ -773,6 +913,10 @@ impl App {
             });
             return;
         }
+        let Some(lock) = instance::take_display() else {
+            self.toast("The iPad display is on in another Mirrorly window", 4.0);
+            return;
+        };
         let session = match display::DisplaySession::start(Some((w.max(h), w.min(h)))) {
             Ok(s) => s,
             Err(e) => {
@@ -791,6 +935,12 @@ impl App {
             Err(e) => tracing::warn!("{e:#}"),
         }
         self.display = Some(session);
+        self.display_lock = Some(lock);
+        self.display_device = self
+            .udid
+            .clone()
+            .filter(|_| self.link.is_some())
+            .and_then(|u| device::claim::mark_showing(&u).map(|mark| (u, mark)));
         self.display_hidden = false;
         // While the iPad is still connected, Mirrorly opens the page there
         // itself; mirroring stops once it shows. Otherwise it's up to the
@@ -851,6 +1001,11 @@ impl App {
     fn stop_display(&mut self) {
         if self.display.take().is_none() {
             return;
+        }
+        self.display_lock = None;
+        // Back to mirroring the iPad that was the display.
+        if let (Some((udid, _)), Some(d)) = (self.display_device.take(), &self.device) {
+            d.connect_to(Some(udid));
         }
         self.opening = None;
         tracing::info!("iPad display stopped");
@@ -1079,6 +1234,8 @@ impl App {
             }
         }
         self.display = None;
+        self.display_lock = None;
+        self.display_device = None;
         self.tray = None;
         self.release_all();
         self.slot.quit();
@@ -1097,6 +1254,74 @@ impl App {
         self.release_all();
         self.apply_size();
         self.slot.request_redraw();
+    }
+
+    /// The stream's picture changed shape: fit the window, drop touches made
+    /// under the old mapping, and end a recording that can't take the new
+    /// size (its file holds one picture size).
+    fn geometry_changed(&mut self) {
+        let size = self.shared.view.lock().unwrap().source().map(|s| s.size());
+        tracing::info!("picture shape changed: {}", self.shared.view.lock().unwrap().describe());
+        if let (Some(rec), Some(size)) = (&self.recording, size)
+            && rec.size != size
+        {
+            tracing::info!("recording ends: the picture went from {:?} to {size:?}", rec.size);
+            self.stop_recording();
+            self.toast("The picture changed shape: recording saved up to here", 4.0);
+        }
+        // The view follows the device against the new stream's turn.
+        self.shared.view.lock().unwrap().follow_device();
+        self.release_all();
+        self.fit_to_picture();
+        self.slot.request_redraw();
+    }
+
+    /// The device turned (SpringBoard). Turn the view so the picture is
+    /// upright and touches land as the device's interface is turned. F12
+    /// still overrides until the next turn.
+    fn device_turned(&mut self, o: device::orientation::Orientation) {
+        let (turned, desc) = {
+            let mut v = self.shared.view.lock().unwrap();
+            v.device_turn = Some(o.panel_turn());
+            (v.follow_device(), v.describe())
+        };
+        if turned {
+            tracing::info!("view follows the device ({o:?}): {desc}");
+            self.release_all();
+            self.apply_size();
+            self.slot.request_redraw();
+        }
+    }
+
+    /// F8: the other way round for a stream whose raster is turned from the
+    /// panel (an iPad sending landscape). Only touches move: the picture
+    /// stays as it is. Nothing tells which way the stream is turned, so if
+    /// taps land in the wrong place, this is the fix.
+    ///
+    /// When the device reports its orientation, touches follow that
+    /// instead, so this turns the picture: use it if the picture is the
+    /// wrong way round while taps land right.
+    fn cycle_touch_turn(&mut self) {
+        let (turn, applies, following) = {
+            let mut v = self.shared.view.lock().unwrap();
+            v.landscape_turn = v.landscape_turn.next();
+            let applies = v.source().is_some_and(|s| s.turn != input::geom::Rotation::R0);
+            let following = v.device_turn.is_some();
+            v.follow_device();
+            (v.landscape_turn, applies, following)
+        };
+        tracing::info!("landscape stream turn now {}° (applies to this stream: {applies}, following the device: {following})", turn.degrees());
+        self.release_all();
+        if following {
+            self.apply_size();
+            self.slot.request_redraw();
+        }
+        let text = match (applies, following) {
+            (false, _) => "Only changes anything for a turned stream".to_string(),
+            (true, true) => format!("Picture turned (stream turn {}°)", turn.degrees()),
+            (true, false) => format!("Touch mapping turned to {}°", turn.degrees()),
+        };
+        self.toast(text, 2.0);
     }
 
     fn toggle_fullscreen(&mut self) {
@@ -1150,7 +1375,7 @@ impl App {
     fn app_switcher(&self) -> HidEvent {
         let v = self.shared.view.lock().unwrap();
         let travel = if v.is_tablet() { 0.45 } else { 0.30 };
-        HidEvent::AppSwitcher { side: v.rotation.bottom_side(), travel }
+        HidEvent::AppSwitcher { side: v.bottom_side(), travel }
     }
 
     /// Lift everything the phone thinks is held (focus loss, disconnect).
@@ -1169,14 +1394,17 @@ impl App {
         let v = self.shared.view.lock().unwrap();
         let m = v.mapper();
         // Home / App Switcher swipes start at the bottom of what is shown.
-        (m, v.rotation.bottom_side())
+        (m, v.bottom_side())
     }
 
     /// The hover bar's controls, in its own client pixels.
     fn toolbar(&self) -> Option<layout::Toolbar> {
-        let shelf = self.shared.chrome.lock().unwrap().shelf.is_some();
+        let (shelf, new_window) = {
+            let c = self.shared.chrome.lock().unwrap();
+            (c.shelf.is_some(), bar::new_window_offered(&c.phones))
+        };
         let display = self.display_offered();
-        self.bar.as_ref().filter(|b| b.is_shown()).map(|b| b.toolbar(shelf, display))
+        self.bar.as_ref().filter(|b| b.is_shown()).map(|b| b.toolbar(shelf, display, new_window))
     }
 
     /// Show or hide the bar (animated). Like macOS, it sits above the phone
@@ -1207,7 +1435,7 @@ impl App {
         let display = self.display_offered();
         let st = {
             let c = self.shared.chrome.lock().unwrap();
-            let hover = c.hover.filter(|h| !matches!(h, Control::Connect | Control::Phone(_) | Control::Forget(_) | Control::StopDisplay));
+            let hover = c.hover.filter(|h| !matches!(h, Control::Connect | Control::Phone(_) | Control::Forget(_) | Control::NewWindow(_) | Control::StopDisplay));
             bar::state_of(&c, hover, display, self.recording.is_some())
         };
         if let Some(b) = self.bar.as_mut() {
@@ -1399,16 +1627,24 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 return;
             }
+            UserEvent::Geometry => {
+                self.geometry_changed();
+                return;
+            }
             UserEvent::Phones(list) => {
                 self.shared.chrome.lock().unwrap().phones = list;
+                // The new-window button comes and goes with the list.
+                self.sync_bar();
                 self.update_hover();
                 self.slot.request_redraw();
                 return;
             }
         };
-        // Several iPhones plugged in and none chosen: stop and show the picker.
+        // Several iPhones plugged in and none chosen, the chosen one open in
+        // another window, or only this PC's display left: stop and show the
+        // picker.
         if let DeviceEvent::Disconnected(r) = &ev
-            && r.contains(device::conn::SEVERAL_ON_USB)
+            && [device::conn::SEVERAL_ON_USB, device::conn::IN_ANOTHER_WINDOW, device::conn::SHOWING_DISPLAY].iter().any(|s| r.contains(s))
             && let Some(d) = &self.device
         {
             d.set_connected(false);
@@ -1427,20 +1663,18 @@ impl ApplicationHandler<UserEvent> for App {
         match ev {
             DeviceEvent::Status(_) => {}
             DeviceEvent::Clipboard(c) => self.clipboard(c),
+            DeviceEvent::Orientation(o) => self.device_turned(o),
             DeviceEvent::Connected(info) => {
                 // First connection done: the welcome checklist retires.
                 if self.shared.chrome.lock().unwrap().welcome.take().is_some() {
                     onboarding::mark_done();
                 }
-                let screen_changed = {
-                    let mut v = self.shared.view.lock().unwrap();
-                    let changed = v.screen != (info.screen_w, info.screen_h);
-                    v.screen = (info.screen_w, info.screen_h);
-                    changed
-                };
-                if screen_changed {
-                    self.apply_size();
-                }
+                // The sink set the panel when the session started (so this
+                // can't tell by comparing); size for it unless the window
+                // already fits. The first frame may refine it (Geometry).
+                self.shared.view.lock().unwrap().screen = (info.screen_w, info.screen_h);
+                self.fit_to_picture();
+                tracing::info!("connected to a {}: {}", info.product_type, self.shared.view.lock().unwrap().describe());
                 let link = match info.transport {
                     device::Transport::Usb => "USB",
                     device::Transport::Wifi => "Wi-Fi",
@@ -1448,6 +1682,7 @@ impl ApplicationHandler<UserEvent> for App {
                 *self.shared.transport.lock().unwrap() = Some(link);
                 self.link = Some(link);
                 self.phone = Some(info.name.clone());
+                self.udid = Some(info.udid.clone());
                 self.set_title();
                 // Copied on Windows while the iPhone was away: hand it over.
                 if self.win_copy_at > self.phone_copy_at {
@@ -1622,6 +1857,7 @@ impl ApplicationHandler<UserEvent> for App {
                     KeyCode::F5 => Some("volup"),
                     KeyCode::F6 => Some("screenshot"),
                     KeyCode::F7 => Some("record"),
+                    KeyCode::F8 => Some("touch-turn"),
                     KeyCode::F9 => Some("probe"),
                     KeyCode::F10 => Some("stats"),
                     KeyCode::F11 => Some("fullscreen"),
@@ -1645,6 +1881,7 @@ impl ApplicationHandler<UserEvent> for App {
                             "volup" => self.send(HidEvent::Button { button: Button::VolumeUp }),
                             "screenshot" => self.screenshot(),
                             "record" => self.toggle_recording(),
+                            "touch-turn" => self.cycle_touch_turn(),
                             "probe" => self.start_probe(),
                             "stats" => {
                                 let on = !self.shared.overlay.load(Relaxed);
@@ -1732,15 +1969,17 @@ fn shelf_for(files: &[std::path::PathBuf]) -> Shelf {
 /// Window class of the Mirrorly window, so a second launch can find it.
 const WINDOW_CLASS: &str = "MirrorlyWindow";
 
-/// One Mirrorly at a time: two would both hold the iPhone (disconnecting
-/// one left the other streaming, and the camera stayed busy). A second
-/// launch brings the running window forward instead.
+/// A plain second launch brings a running window forward instead of
+/// starting another copy. Another device gets a window of its own (with
+/// `--device`, as the bar button does); two windows never mirror the same
+/// device (see `device::claim`). If every window is hidden (its iPad is
+/// being a display), there is nothing to bring forward: a new window opens.
 fn already_running() -> bool {
     use windows::{
         Win32::{
             Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
             System::Threading::CreateMutexW,
-            UI::WindowsAndMessaging::{FindWindowW, IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow},
+            UI::WindowsAndMessaging::{FindWindowExW, IsIconic, IsWindowVisible, SW_RESTORE, SetForegroundWindow, ShowWindow},
         },
         core::{HSTRING, w},
     };
@@ -1750,13 +1989,22 @@ fn already_running() -> bool {
         if GetLastError() != ERROR_ALREADY_EXISTS {
             return false;
         }
-        if let Ok(h) = FindWindowW(&HSTRING::from(WINDOW_CLASS), None) {
-            if IsIconic(h).as_bool() {
-                let _ = ShowWindow(h, SW_RESTORE);
+        let class = HSTRING::from(WINDOW_CLASS);
+        let mut after = None;
+        let mut hidden = false;
+        while let Ok(h) = FindWindowExW(None, after, &class, None) {
+            if IsWindowVisible(h).as_bool() {
+                if IsIconic(h).as_bool() {
+                    let _ = ShowWindow(h, SW_RESTORE);
+                }
+                let _ = SetForegroundWindow(h);
+                return true;
             }
-            let _ = SetForegroundWindow(h);
+            hidden = true;
+            after = Some(h);
         }
-        true
+        // No window yet (that copy is still starting): leave it be.
+        !hidden
     }
 }
 
@@ -1866,10 +2114,19 @@ fn main() -> Result<()> {
         std::process::exit(code);
     }
     // Before logging: a second copy must not truncate the running one's log.
-    if already_running() {
-        return Ok(());
+    match &args.device {
+        Some(udid) if !device::conn::valid_udid(udid) => anyhow::bail!("--device: not a device ID: {udid}"),
+        // Already mirrored in another window: that one comes forward.
+        Some(udid) => {
+            if let Some(hwnd) = device::claim::window_elsewhere(udid) {
+                instance::bring_forward(hwnd);
+                return Ok(());
+            }
+        }
+        None if already_running() => return Ok(()),
+        None => {}
     }
-    init_logging(args.console, "Mirrorly.log");
+    init_logging(args.console, &instance::log_name());
     tracing::info!("Mirrorly {} starting", env!("CARGO_PKG_VERSION"));
 
     let event_loop = EventLoop::<UserEvent>::with_user_event().build().context("event loop")?;
@@ -1889,6 +2146,7 @@ fn main() -> Result<()> {
         phone: None,
         link: None,
         size_level: DEFAULT_SIZE,
+        sized_for: None,
         bar: None,
         bar_cursor: None,
         hide_bar_at: None,
@@ -1905,6 +2163,9 @@ fn main() -> Result<()> {
         phone_copy_at: None,
         clip_writing: false,
         display: None,
+        display_lock: None,
+        display_device: None,
+        udid: None,
         tray: None,
         display_hidden: false,
         display_setup: false,

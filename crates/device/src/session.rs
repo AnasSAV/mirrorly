@@ -19,12 +19,15 @@ use input::HidEvent;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::{
+    claim::{self, Claim},
     clipboard::{self, ClipCmd, ClipEvent},
-    conn::{NoDelayUsbmux, SEVERAL_ON_USB, open_tunnel, usb_device_for},
+    conn::{IN_ANOTHER_WINDOW, NoDelayUsbmux, SEVERAL_ON_USB, SHOWING_DISPLAY, open_tunnel, usb_device_for},
     ddi,
     feedback::{self, Feedback, RctlMode},
     hid::{self, HidStats, Indigo, Stamped, Uhs},
-    media, wifi,
+    media,
+    orientation::{self, Orientation},
+    wifi,
 };
 
 const DISPLAY_SERVICE: &str = "com.apple.coredevice.displayservice";
@@ -56,6 +59,9 @@ pub enum DeviceEvent {
     Disconnected(String),
     /// File transfer through the iPhone's clipboard.
     Clipboard(ClipEvent),
+    /// The device's interface turned (sent once when the session starts,
+    /// usually before `Connected`, then on each change).
+    Orientation(Orientation),
 }
 
 /// Start of the reason given when the device's iOS is older than 27.
@@ -100,6 +106,8 @@ pub struct Options {
     pub hid_settle: Duration,
     /// Clock shared with the app, µs.
     pub now_us: fn() -> u64,
+    /// The device to connect to from the start (`None`: whichever one).
+    pub target: Option<String>,
 }
 
 pub struct DeviceHandle {
@@ -183,7 +191,7 @@ pub fn start<S: MediaSink>(
     let (hid_tx, hid_rx) = mpsc::unbounded_channel();
     let (clip_tx, clip_rx) = mpsc::unbounded_channel();
     let (want, want_rx) = watch::channel(true);
-    let (target, target_rx) = watch::channel(None);
+    let (target, target_rx) = watch::channel(opts.target.clone());
     let keyframes = KeyframeRequester::default();
     let hid_stats = Arc::new(HidStats::default());
     let (kf, stats) = (keyframes.clone(), hid_stats.clone());
@@ -242,9 +250,14 @@ async fn session_loop<S: MediaSink>(
     let hid_rx = chans.hid_rx.clone();
     let mut want = chans.want.clone();
     let mut sink = sink;
+    // The device this window mirrors, kept through reconnects so no other
+    // window takes it meanwhile (see `claim`).
+    let mut held: Option<Claim> = None;
     loop {
-        // Disconnected by the user: wait to be asked again.
+        // Disconnected by the user: let go of the device, and wait to be
+        // asked again.
         if !*want.borrow_and_update() {
+            held = None;
             on_event(DeviceEvent::Disconnected(USER_DISCONNECT.into()));
             while !*want.borrow_and_update() {
                 if want.changed().await.is_err() {
@@ -253,7 +266,7 @@ async fn session_loop<S: MediaSink>(
             }
         }
         on_event(DeviceEvent::Status("Connecting…".into()));
-        let (s, reason) = run_once(sink, &on_event, &events, &opts, &chans, &keyframes, &stats).await;
+        let (s, reason) = run_once(sink, &on_event, &events, &opts, &chans, &keyframes, &stats, &mut held).await;
         sink = s;
         *keyframes.0.lock().unwrap() = None;
         // Input typed while disconnected must not replay on reconnect.
@@ -262,6 +275,10 @@ async fn session_loop<S: MediaSink>(
         if !*want.borrow() {
             tracing::info!("disconnected by the user");
             continue;
+        }
+        // Open in another window: nothing to retry until the user picks.
+        if reason.contains(IN_ANOTHER_WINDOW) {
+            held = None;
         }
         tracing::warn!("session ended: {reason}");
         on_event(DeviceEvent::Disconnected(reason));
@@ -282,7 +299,8 @@ struct Prepared {
 }
 
 /// One connection, start to finish. The sink always comes back, with the
-/// reason the session ended.
+/// reason the session ended. `held`: the device this window holds.
+#[allow(clippy::too_many_arguments)]
 async fn run_once<S: MediaSink>(
     mut sink: S,
     on_event: &impl Fn(DeviceEvent),
@@ -291,12 +309,13 @@ async fn run_once<S: MediaSink>(
     chans: &Channels,
     keyframes: &KeyframeRequester,
     stats: &Arc<HidStats>,
+    held: &mut Option<Claim>,
 ) -> (S, String) {
     // Connecting can take seconds (Wi-Fi search): give up at once if the
     // user disconnects meanwhile.
     let target = chans.target.borrow().clone();
     let prepared = tokio::select! {
-        r = prepare(on_event, opts, target.as_deref()) => r,
+        r = prepare(on_event, opts, target.as_deref(), held) => r,
         _ = turned_off(chans.want.clone()) => return (sink, USER_DISCONNECT.into()),
     };
     let Prepared { mut tunnel, media: m, fb, info } = match prepared {
@@ -311,6 +330,17 @@ async fn run_once<S: MediaSink>(
     sink.session_started(&info, keyframes.clone());
     let (cancel_tx, cancel_rx) = oneshot::channel();
     let mut rx_task = tokio::spawn(rx_loop(sink, m.video.clone(), fb.clone(), opts.now_us, cancel_rx));
+    // Which way the device is turned, so the view can follow; on its own
+    // connection through the tunnel. Started with the stream rather than
+    // after input is up, so the first reading usually comes before the
+    // first frame (measured: started after Connected, it came ~0.5 s after,
+    // and the first frames showed the previous device's or session's turn).
+    let orientation_task = {
+        let ev = events.clone();
+        tokio::spawn(orientation::watch(tunnel.adapter.clone(), tunnel.handshake.clone(), move |o| {
+            ev(DeviceEvent::Orientation(o))
+        }))
+    };
 
     let hid = connect_hid(&mut tunnel, opts.hid_settle).await;
     let (sink, reason) = match hid {
@@ -358,6 +388,7 @@ async fn run_once<S: MediaSink>(
                 })
             };
             let on_wifi = info.transport == Transport::Wifi;
+            let udid = info.udid.clone();
             on_event(DeviceEvent::Connected(info));
             let ended = tokio::select! {
                 r = &mut rx_task => {
@@ -372,7 +403,7 @@ async fn run_once<S: MediaSink>(
                     (s, USER_DISCONNECT.into())
                 }
                 // USB is preferred: leave Wi-Fi as soon as a cable appears.
-                _ = usb_appears(target.as_deref()), if on_wifi => {
+                _ = usb_appears(target.as_deref(), &udid), if on_wifi => {
                     hid_task.abort();
                     let _ = cancel_tx.send(());
                     let (s, _) = rx_task.await.expect("receive task panicked");
@@ -392,6 +423,7 @@ async fn run_once<S: MediaSink>(
             ended
         }
     };
+    orientation_task.abort();
     let mut sink = sink;
     sink.session_ended();
 
@@ -401,11 +433,12 @@ async fn run_once<S: MediaSink>(
     (sink, reason)
 }
 
-/// Resolves once the iPhone (the chosen one, or any) is plugged in.
-async fn usb_appears(target: Option<&str>) {
+/// Resolves once an iPhone this window would use is plugged in (the chosen
+/// one; else the one it mirrors, or one no other window has).
+async fn usb_appears(target: Option<&str>, current: &str) {
     loop {
         tokio::time::sleep(Duration::from_secs(2)).await;
-        if usb_device_for(target).await.is_ok() {
+        if usb_device_for(target, Some(current)).await.is_ok() {
             return;
         }
     }
@@ -419,15 +452,28 @@ async fn connect_hid(t: &mut crate::conn::Tunnel, settle: Duration) -> Result<(U
     Ok((uhs, indigo))
 }
 
+/// Make `udid` the device this window holds, letting go of any other.
+fn hold(held: &mut Option<Claim>, udid: &str) -> Result<()> {
+    if held.as_ref().is_some_and(|c| c.udid() == udid) {
+        return Ok(());
+    }
+    *held = None;
+    *held = Some(claim::take(udid).ok_or_else(|| anyhow!("this iPhone {IN_ANOTHER_WINDOW}"))?);
+    Ok(())
+}
+
 /// Connect, check prerequisites and start the media stream. `Ok(Err(..))`
 /// is a planned early end (e.g. the DDI was just installed).
 async fn prepare(
     on_event: &impl Fn(DeviceEvent),
     opts: &Options,
     target: Option<&str>,
+    held: &mut Option<Claim>,
 ) -> Result<Result<Prepared, String>> {
-    let (mut t, info) = match usb_device_for(target).await {
+    let holding = held.as_ref().map(|c| c.udid().to_string());
+    let (mut t, info) = match usb_device_for(target, holding.as_deref()).await {
         Ok(dev) => {
+            hold(held, &dev.udid)?;
             let provider = NoDelayUsbmux::new(&dev);
             let info = match read_info(&provider, &dev.udid).await {
                 // The device forgot this PC (or never trusted it): ask it to
@@ -472,12 +518,25 @@ async fn prepare(
             }
             (open_tunnel(&provider).await?, info)
         }
-        // Several iPhones on USB: the user has to pick one.
-        Err(e) if e.to_string().contains(SEVERAL_ON_USB) => return Err(e),
+        // Several iPhones on USB, or the chosen one open in another window:
+        // the user has to pick.
+        Err(e) if e.to_string().contains(SEVERAL_ON_USB) || e.to_string().contains(IN_ANOTHER_WINDOW) => return Err(e),
         Err(usb_err) if opts.wifi => {
             let mut paired = wifi::load_paired().await;
             if let Some(udid) = target {
                 paired.retain(|p| p.info.udid == udid);
+            }
+            // Not one another window mirrors, nor (unless chosen) this PC's
+            // display.
+            let before = paired.len();
+            let showing = |udid: &str| target.is_none() && claim::showing(udid);
+            let display_left = paired.iter().any(|p| showing(&p.info.udid) && !claim::elsewhere(&p.info.udid));
+            paired.retain(|p| !claim::elsewhere(&p.info.udid) && !showing(&p.info.udid));
+            if before > 0 && paired.is_empty() {
+                if display_left {
+                    bail!("the iPad {SHOWING_DISPLAY}");
+                }
+                bail!("{} {IN_ANOTHER_WINDOW}", if target.is_some() { "this iPhone" } else { "every iPhone" });
             }
             if paired.is_empty() {
                 return Err(usb_err.context("no Wi-Fi pairing yet: connect the iPhone by USB once"));
@@ -500,6 +559,7 @@ async fn prepare(
             };
             on_event(DeviceEvent::Status(format!("Connecting over Wi-Fi ({ip})…")));
             let p = paired.swap_remove(idx);
+            hold(held, &p.info.udid)?;
             let info = p.info;
             let mut record = p.record;
             let tunnel = tokio::spawn(async move { wifi::open_tunnel(ip, port, &mut record).await })

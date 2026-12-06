@@ -28,6 +28,8 @@ pub enum Control {
     Phone(usize),
     /// Forget that phone.
     Forget(usize),
+    /// Mirror that phone in a new window.
+    NewWindow(usize),
     /// What was copied on the iPhone: press and drag it out of the window.
     Shelf,
     /// Use the iPad as a second monitor (bar button, iPads only).
@@ -40,6 +42,9 @@ pub enum Control {
     StopDisplay,
     /// The settings menu (bar button).
     Settings,
+    /// Mirror another device in a new window (bar button, while a listed
+    /// device has no window).
+    OpenWindow,
 }
 
 #[derive(Debug, Clone)]
@@ -67,10 +72,11 @@ pub fn corner_radius(view: Rect) -> f64 {
 }
 
 /// Lay out the controls inside `bar`, with the shelf chip when something
-/// copied on the iPhone is waiting and the display button for an iPad.
-/// Icon buttons that don't fit beside the window buttons are left out,
-/// least needed first.
-pub fn toolbar(bar: Rect, scale: f64, shelf: bool, display: bool) -> Toolbar {
+/// copied on the iPhone is waiting, the display button for an iPad, and the
+/// new-window button while another device could have a window. Icon buttons
+/// that don't fit beside the window buttons are left out, least needed
+/// first.
+pub fn toolbar(bar: Rect, scale: f64, shelf: bool, display: bool, new_window: bool) -> Toolbar {
     let cy = bar.y + bar.h / 2.0;
     let r = 6.5 * scale;
     let step = 20.0 * scale;
@@ -93,6 +99,7 @@ pub fn toolbar(bar: Rect, scale: f64, shelf: bool, display: bool) -> Toolbar {
         Control::Screenshot,
         Control::Record,
         Control::Display,
+        Control::OpenWindow,
         Control::Settings,
     ];
     let lights_start = close_x - 2.0 * step - r - 10.0 * scale;
@@ -102,7 +109,7 @@ pub fn toolbar(bar: Rect, scale: f64, shelf: bool, display: bool) -> Toolbar {
     let reserve = if shelf { SHELF_MIN * scale + 20.0 * scale } else { 0.0 };
     let icons: Vec<(Control, Rect)> = wanted
         .into_iter()
-        .filter(|c| *c != Control::Display || display)
+        .filter(|c| (*c != Control::Display || display) && (*c != Control::OpenWindow || new_window))
         .enumerate()
         .map(|(i, c)| (c, icon(i as f64)))
         .take_while(|(_, rect)| rect.x + rect.w <= lights_start - reserve)
@@ -147,9 +154,17 @@ pub fn connect_button(view: Rect, scale: f64) -> Rect {
 /// Height of the picker's header (title and hint) above the rows.
 pub const PICKER_HEADER: f64 = 96.0;
 
-/// Rows of the iPhone picker on the disconnected page: (row, Forget button)
-/// for as many of `n` phones as fit.
-pub fn picker_rows(view: Rect, scale: f64, n: usize) -> Vec<(Rect, Rect)> {
+/// A row of the iPhone picker and its buttons.
+#[derive(Debug, Clone, Copy)]
+pub struct PickerRow {
+    pub row: Rect,
+    pub forget: Rect,
+    pub new_window: Rect,
+}
+
+/// Rows of the iPhone picker on the disconnected page, for as many of `n`
+/// phones as fit.
+pub fn picker_rows(view: Rect, scale: f64, n: usize) -> Vec<PickerRow> {
     let pad = 18.0 * scale;
     let (h, gap) = (60.0 * scale, 10.0 * scale);
     let top = picker_top(view, scale) + PICKER_HEADER * scale;
@@ -158,8 +173,11 @@ pub fn picker_rows(view: Rect, scale: f64, n: usize) -> Vec<(Rect, Rect)> {
         .map(|i| Rect { x: view.x + pad, y: top + i as f64 * (h + gap), w: view.w - 2.0 * pad, h })
         .take_while(|r| r.y + r.h <= bottom)
         .map(|r| {
-            let fw = 72.0 * scale;
-            (r, Rect { x: r.x + r.w - fw - 8.0 * scale, y: r.y + (r.h - 30.0 * scale) / 2.0, w: fw, h: 30.0 * scale })
+            let (fw, bh) = (72.0 * scale, 30.0 * scale);
+            let forget = Rect { x: r.x + r.w - fw - 8.0 * scale, y: r.y + (r.h - bh) / 2.0, w: fw, h: bh };
+            let nw = 34.0 * scale;
+            let new_window = Rect { x: forget.x - nw - 4.0 * scale, w: nw, ..forget };
+            PickerRow { row: r, forget, new_window }
         })
         .collect()
 }
@@ -183,11 +201,11 @@ mod tests {
 
     #[test]
     fn controls_are_inside_the_bar_and_distinct() {
-        let t = toolbar(bar(), 1.0, false, true);
+        let t = toolbar(bar(), 1.0, false, true, false);
         assert_eq!(t.icons.last().map(|i| i.0), Some(Control::Settings));
         assert!(t.icons.iter().any(|i| i.0 == Control::Display));
         assert!(t.icons.iter().any(|i| i.0 == Control::Record) && t.icons.iter().any(|i| i.0 == Control::Screenshot));
-        assert!(!toolbar(bar(), 1.0, false, false).icons.iter().any(|i| i.0 == Control::Display), "iPads only");
+        assert!(!toolbar(bar(), 1.0, false, false, false).icons.iter().any(|i| i.0 == Control::Display), "iPads only");
         for &(c, cx, cy, _) in &t.lights {
             assert!(inside(t.bar, cx, cy));
             assert_eq!(t.hit(cx, cy), Some(c));
@@ -214,7 +232,7 @@ mod tests {
 
     #[test]
     fn a_narrow_bar_drops_the_least_needed_buttons() {
-        let t = toolbar(Rect { w: 260.0, ..bar() }, 1.0, false, true);
+        let t = toolbar(Rect { w: 260.0, ..bar() }, 1.0, false, true, false);
         let have: Vec<Control> = t.icons.iter().map(|i| i.0).collect();
         assert_eq!(&have[..3], &[Control::Home, Control::AppSwitcher, Control::Rotate]);
         assert!(!have.contains(&Control::Display), "dropped first");
@@ -224,14 +242,14 @@ mod tests {
 
     #[test]
     fn shelf_sits_between_lights_and_icons() {
-        let t = toolbar(bar(), 1.0, true, true);
+        let t = toolbar(bar(), 1.0, true, true, false);
         let s = t.shelf.expect("room for the shelf");
         let last = t.icons.last().unwrap().1;
         assert!(s.x > last.x + last.w);
         assert!(s.x + s.w < t.lights[0].1 - t.lights[0].3);
         assert_eq!(t.hit(s.x + s.w / 2.0, s.y + s.h / 2.0), Some(Control::Shelf));
         // A tiny bar has no room: no chip rather than an overlap.
-        assert!(toolbar(Rect { w: 140.0, ..bar() }, 1.0, true, false).shelf.is_none());
+        assert!(toolbar(Rect { w: 140.0, ..bar() }, 1.0, true, false, false).shelf.is_none());
     }
 
     #[test]
@@ -239,15 +257,26 @@ mod tests {
         // An iPhone-sized window: without a chip the buttons fill the bar,
         // with one the least needed make room, and Home stays.
         let narrow = Rect { w: 300.0, ..bar() };
-        assert!(toolbar(narrow, 1.0, false, false).icons.len() > toolbar(narrow, 1.0, true, false).icons.len());
-        let t = toolbar(narrow, 1.0, true, false);
+        assert!(toolbar(narrow, 1.0, false, false, false).icons.len() > toolbar(narrow, 1.0, true, false, false).icons.len());
+        let t = toolbar(narrow, 1.0, true, false, false);
         let s = t.shelf.expect("the chip is shown");
         assert!(s.w >= SHELF_MIN);
         assert_eq!(t.icons[0].0, Control::Home);
         let last = t.icons.last().unwrap().1;
         assert!(last.x + last.w < s.x && s.x + s.w < t.lights[0].1 - t.lights[0].3);
         // Scaled for DPI the same way.
-        assert!(toolbar(Rect { w: 600.0, h: 2.0 * BAR_HEIGHT, ..bar() }, 2.0, true, false).shelf.is_some());
+        assert!(toolbar(Rect { w: 600.0, h: 2.0 * BAR_HEIGHT, ..bar() }, 2.0, true, false, false).shelf.is_some());
+    }
+
+    #[test]
+    fn new_window_button_only_when_offered() {
+        let has = |t: Toolbar| t.icons.iter().any(|i| i.0 == Control::OpenWindow);
+        assert!(!has(toolbar(bar(), 1.0, false, false, false)));
+        let t = toolbar(bar(), 1.0, false, true, true);
+        assert!(has(t.clone()));
+        let order: Vec<Control> = t.icons.iter().map(|i| i.0).collect();
+        let at = |c| order.iter().position(|x| *x == c).unwrap();
+        assert!(at(Control::Display) < at(Control::OpenWindow) && at(Control::OpenWindow) < at(Control::Settings));
     }
 
     #[test]
@@ -256,11 +285,13 @@ mod tests {
         let rows = picker_rows(view, 1.0, 20);
         assert!(!rows.is_empty() && rows.len() < 20, "only as many rows as fit");
         for w in rows.windows(2) {
-            assert!(w[0].0.y + w[0].0.h < w[1].0.y);
+            assert!(w[0].row.y + w[0].row.h < w[1].row.y);
         }
-        for (row, forget) in &rows {
-            assert!(row.y + row.h <= view.y + view.h);
-            assert!(inside(*row, forget.x + 1.0, forget.y + 1.0), "Forget sits inside its row");
+        for r in &rows {
+            assert!(r.row.y + r.row.h <= view.y + view.h);
+            assert!(inside(r.row, r.forget.x + 1.0, r.forget.y + 1.0), "Forget sits inside its row");
+            assert!(inside(r.row, r.new_window.x + 1.0, r.new_window.y + 1.0), "so does New window");
+            assert!(r.new_window.x + r.new_window.w < r.forget.x, "beside Forget, not over it");
         }
     }
 
@@ -277,8 +308,8 @@ mod tests {
 
     #[test]
     fn scales_with_dpi() {
-        let a = toolbar(bar(), 1.0, false, false);
-        let b = toolbar(Rect { h: 2.0 * BAR_HEIGHT, w: 824.0, ..bar() }, 2.0, false, false);
+        let a = toolbar(bar(), 1.0, false, false, false);
+        let b = toolbar(Rect { h: 2.0 * BAR_HEIGHT, w: 824.0, ..bar() }, 2.0, false, false, false);
         assert!((b.lights[0].3 - 2.0 * a.lights[0].3).abs() < 1e-9);
     }
 }

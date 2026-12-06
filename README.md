@@ -169,7 +169,7 @@ flowchart LR
 | **Drag up from the very bottom edge** | Go Home (pause before letting go for the App Switcher); works in landscape too |
 | **Drag down from the top edge** | Notification Center (left) or Control Center (right) |
 | **Right-click** | Go Home |
-| **Point at the window** | Show the bar: Home, App Switcher, Rotate, Disconnect, Screenshot, Record and the settings gear on the left, copied files in the middle, window buttons on the right |
+| **Point at the window** | Show the bar: Home, App Switcher, Rotate, Disconnect, Screenshot, Record, New window (when another device has no window) and the settings gear on the left, copied files in the middle, window buttons on the right |
 | **Right-click the bar** | Settings (also the gear on the bar) |
 | **Drag the bar** | Move the window |
 | **Ctrl + wheel** or the **green button** | Make the window bigger or smaller |
@@ -190,11 +190,12 @@ as it does on Windows (arrows, Home, End, Page Up and Down, Delete).
 | <kbd>F4</kbd> / <kbd>F5</kbd> | Volume down / up |
 | <kbd>F6</kbd> | Screenshot (Pictures › Mirrorly) |
 | <kbd>F7</kbd> | Start / stop recording (Videos › Mirrorly) |
+| <kbd>F8</kbd> | iPad sending a landscape picture: if it shows the wrong way round (or taps miss), try the next turn |
 | <kbd>F11</kbd> | Fullscreen |
-| <kbd>F12</kbd> / <kbd>Shift</kbd> <kbd>F12</kbd> | Rotate the view for landscape apps |
+| <kbd>F12</kbd> / <kbd>Shift</kbd> <kbd>F12</kbd> | Rotate the view by hand |
 
-> The iPhone always sends its screen upright, so when an app turns sideways,
-> rotate the view with <kbd>F12</kbd> or the rotate button.
+> The window turns by itself when the phone does. <kbd>F12</kbd> or the rotate
+> button turns it by hand, until the phone turns again.
 
 ### Disconnect and switch iPhones
 
@@ -210,11 +211,30 @@ The disconnected screen lists every iPhone Mirrorly knows:
 | 🟢 **Plugged in** | connected by cable; click it to mirror over USB |
 | **Wi-Fi, when nearby** | connected to this PC before; click it to find it on your network |
 | **Forget** | remove its Wi-Fi pairing (plug it in again to use it) |
+| **Open in another window** | another Mirrorly window is mirroring it; click it to go there |
+| **New window** button | mirror it in a window of its own, beside this one |
 
 To use **another iPhone**, disconnect, plug the other one in and click it.
 The first time, unlock it, tap **Trust** and turn on Developer Mode, just
 like the first phone. If two iPhones are plugged in at once, Mirrorly asks
 which one to mirror.
+
+### Several at once
+
+To mirror an iPhone and an iPad (or two iPhones) side by side, click the
+**New window** button on the bar. It shows while a device in the list has no
+window; with several, it asks which. The same choice is in the settings menu
+(**Mirror in a new window**), and each row of the list has a **New window**
+button. Each device gets a window of its own, and a
+device is only ever mirrored in one window: the others skip it, and its row
+in their list takes you to its window. Starting Mirrorly again brings the
+window you already have forward; `Mirrorly.exe --device <UDID>` opens one for
+that device.
+
+Copies made on the PC go to every device that's connected. A copy made on one
+device doesn't pass through Mirrorly to the other (it might be a password).
+The iPad display can be on in one window at a time. While an iPad is the
+display, new windows leave it alone unless you pick it from the list.
 
 ## Drag and drop files
 
@@ -512,10 +532,12 @@ Not yet: Mirrorly shows the screen only, and recordings have no sound.
 </details>
 
 <details>
-<summary><b>Why doesn't the window turn by itself when an app goes landscape?</b></summary>
+<summary><b>Does the window turn by itself when the phone goes landscape?</b></summary>
 
-The iPhone always sends its screen upright and doesn't say which way an app is
-turned. Use <kbd>F12</kbd> or the rotate button on the bar.
+Yes. The video itself doesn't say which way the screen is turned, but the
+phone's home screen service does: Mirrorly asks it a few times a second and
+turns the window to match, over USB and Wi-Fi. <kbd>F12</kbd> or the rotate
+button still turns it by hand, until the phone turns again.
 </details>
 
 <details>
@@ -547,10 +569,14 @@ is in front, which made it unreliable.
 <details>
 <summary><b>Does it work with an iPad?</b></summary>
 
-Yes, in portrait and landscape. Turn the view with <kbd>F12</kbd> to match the
-iPad, and the Home and App Switcher swipes come from the bottom of what you
-see. Everything else (keyboard, clipboard, drag and drop) works the same as on
+Yes, in portrait and landscape. The window turns with the iPad, and the Home
+and App Switcher swipes come from the bottom of what you see. Everything else (keyboard, clipboard, drag and drop) works the same as on
 an iPhone.
+
+Some iPads (e.g. the iPad mini 6, on iPadOS 27) send their screen as a
+landscape picture; the window takes that shape by itself. If the picture is
+then the wrong way round (or, if it can't tell which way the iPad is turned,
+taps land in the wrong place), press <kbd>F8</kbd> until it isn't.
 </details>
 
 ---
