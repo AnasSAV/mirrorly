@@ -233,7 +233,8 @@ that device.
 
 Copies made on the PC go to every device that's connected. A copy made on one
 device doesn't pass through Mirrorly to the other (it might be a password).
-The iPad display can be on in one window at a time.
+The iPad display can be on in one window at a time. While an iPad is the
+display, new windows leave it alone unless you pick it from the list.
 
 ## Drag and drop files
 

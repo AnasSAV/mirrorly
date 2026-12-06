@@ -28,6 +28,8 @@ pub struct Phone {
     pub here: bool,
     /// Mirrored in another Mirrorly window.
     pub elsewhere: bool,
+    /// This PC's display (an iPad as a second monitor).
+    pub display: bool,
 }
 
 /// Watch for iPhones; `on_change` gets the full list whenever it changes
@@ -64,6 +66,7 @@ async fn scan(names: &mut HashMap<String, (String, String)>) -> Vec<Phone> {
             remembered: true,
             here: false,
             elsewhere: false,
+            display: false,
         })
         .collect();
     for dev in &usb {
@@ -83,11 +86,13 @@ async fn scan(names: &mut HashMap<String, (String, String)>) -> Vec<Phone> {
             remembered: false,
             here: false,
             elsewhere: false,
+            display: false,
         });
     }
     for p in &mut phones {
         p.here = crate::claim::held_here(&p.udid);
         p.elsewhere = crate::claim::elsewhere(&p.udid);
+        p.display = crate::claim::showing(&p.udid);
     }
     // Plugged in first, then by name.
     phones.sort_by(|a, b| b.usb.cmp(&a.usb).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));

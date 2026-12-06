@@ -613,5 +613,11 @@ pub fn state_of(c: &crate::state::Chrome, hover: Option<Control>, display: bool,
 
 /// Whether a listed device has no window yet (the bar then offers one).
 pub fn new_window_offered(phones: &[device::phones::Phone]) -> bool {
-    phones.iter().any(|p| !p.here && !p.elsewhere)
+    phones.iter().any(could_open)
+}
+
+/// A device that could be mirrored in a new window: not mirrored anywhere,
+/// and not this PC's display (it can still be picked from the list).
+pub fn could_open(p: &device::phones::Phone) -> bool {
+    !p.here && !p.elsewhere && !p.display
 }

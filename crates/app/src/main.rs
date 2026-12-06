@@ -268,6 +268,11 @@ struct App {
     display: Option<display::DisplaySession>,
     /// Held while this window has the iPad display (one for the whole PC).
     display_lock: Option<instance::Named>,
+    /// The iPad being the display, marked so that automatic choice leaves it
+    /// alone; this window goes back to it when the display stops.
+    display_device: Option<(String, instance::Named)>,
+    /// The device this window last connected to.
+    udid: Option<String>,
     /// Its notification-area icon (the window is hidden meanwhile).
     tray: Option<tray::Tray>,
     /// The window stepped aside for the display.
@@ -755,7 +760,7 @@ impl App {
         let chosen = device::docs::chosen();
         // Devices that could have a window of their own.
         let others: Vec<device::phones::Phone> =
-            self.shared.chrome.lock().unwrap().phones.iter().filter(|p| !p.here && !p.elsewhere).cloned().collect();
+            self.shared.chrome.lock().unwrap().phones.iter().filter(|p| bar::could_open(p)).cloned().collect();
         let Some(choice) = settings::show(self.hwnd, apps, chosen.as_deref(), &others) else {
             return;
         };
@@ -786,7 +791,7 @@ impl App {
     /// one; with several, a menu asks which.
     fn open_another(&mut self) {
         let free: Vec<device::phones::Phone> =
-            self.shared.chrome.lock().unwrap().phones.iter().filter(|p| !p.here && !p.elsewhere).cloned().collect();
+            self.shared.chrome.lock().unwrap().phones.iter().filter(|p| bar::could_open(p)).cloned().collect();
         let pick = match free.as_slice() {
             [] => None,
             [p] => Some(p.clone()),
@@ -931,6 +936,11 @@ impl App {
         }
         self.display = Some(session);
         self.display_lock = Some(lock);
+        self.display_device = self
+            .udid
+            .clone()
+            .filter(|_| self.link.is_some())
+            .and_then(|u| device::claim::mark_showing(&u).map(|mark| (u, mark)));
         self.display_hidden = false;
         // While the iPad is still connected, Mirrorly opens the page there
         // itself; mirroring stops once it shows. Otherwise it's up to the
@@ -993,6 +1003,10 @@ impl App {
             return;
         }
         self.display_lock = None;
+        // Back to mirroring the iPad that was the display.
+        if let (Some((udid, _)), Some(d)) = (self.display_device.take(), &self.device) {
+            d.connect_to(Some(udid));
+        }
         self.opening = None;
         tracing::info!("iPad display stopped");
         self.tray = None;
@@ -1221,6 +1235,7 @@ impl App {
         }
         self.display = None;
         self.display_lock = None;
+        self.display_device = None;
         self.tray = None;
         self.release_all();
         self.slot.quit();
@@ -1625,10 +1640,11 @@ impl ApplicationHandler<UserEvent> for App {
                 return;
             }
         };
-        // Several iPhones plugged in and none chosen, or the chosen one open
-        // in another window: stop and show the picker.
+        // Several iPhones plugged in and none chosen, the chosen one open in
+        // another window, or only this PC's display left: stop and show the
+        // picker.
         if let DeviceEvent::Disconnected(r) = &ev
-            && (r.contains(device::conn::SEVERAL_ON_USB) || r.contains(device::conn::IN_ANOTHER_WINDOW))
+            && [device::conn::SEVERAL_ON_USB, device::conn::IN_ANOTHER_WINDOW, device::conn::SHOWING_DISPLAY].iter().any(|s| r.contains(s))
             && let Some(d) = &self.device
         {
             d.set_connected(false);
@@ -1666,6 +1682,7 @@ impl ApplicationHandler<UserEvent> for App {
                 *self.shared.transport.lock().unwrap() = Some(link);
                 self.link = Some(link);
                 self.phone = Some(info.name.clone());
+                self.udid = Some(info.udid.clone());
                 self.set_title();
                 // Copied on Windows while the iPhone was away: hand it over.
                 if self.win_copy_at > self.phone_copy_at {
@@ -1952,16 +1969,17 @@ fn shelf_for(files: &[std::path::PathBuf]) -> Shelf {
 /// Window class of the Mirrorly window, so a second launch can find it.
 const WINDOW_CLASS: &str = "MirrorlyWindow";
 
-/// A plain second launch brings the running window forward instead of
+/// A plain second launch brings a running window forward instead of
 /// starting another copy. Another device gets a window of its own (with
-/// `--device`, as the settings menu does); two windows never mirror the
-/// same device (see `device::claim`).
+/// `--device`, as the bar button does); two windows never mirror the same
+/// device (see `device::claim`). If every window is hidden (its iPad is
+/// being a display), there is nothing to bring forward: a new window opens.
 fn already_running() -> bool {
     use windows::{
         Win32::{
             Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
             System::Threading::CreateMutexW,
-            UI::WindowsAndMessaging::{FindWindowW, IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow},
+            UI::WindowsAndMessaging::{FindWindowExW, IsIconic, IsWindowVisible, SW_RESTORE, SetForegroundWindow, ShowWindow},
         },
         core::{HSTRING, w},
     };
@@ -1971,13 +1989,22 @@ fn already_running() -> bool {
         if GetLastError() != ERROR_ALREADY_EXISTS {
             return false;
         }
-        if let Ok(h) = FindWindowW(&HSTRING::from(WINDOW_CLASS), None) {
-            if IsIconic(h).as_bool() {
-                let _ = ShowWindow(h, SW_RESTORE);
+        let class = HSTRING::from(WINDOW_CLASS);
+        let mut after = None;
+        let mut hidden = false;
+        while let Ok(h) = FindWindowExW(None, after, &class, None) {
+            if IsWindowVisible(h).as_bool() {
+                if IsIconic(h).as_bool() {
+                    let _ = ShowWindow(h, SW_RESTORE);
+                }
+                let _ = SetForegroundWindow(h);
+                return true;
             }
-            let _ = SetForegroundWindow(h);
+            hidden = true;
+            after = Some(h);
         }
-        true
+        // No window yet (that copy is still starting): leave it be.
+        !hidden
     }
 }
 
@@ -2137,6 +2164,8 @@ fn main() -> Result<()> {
         clip_writing: false,
         display: None,
         display_lock: None,
+        display_device: None,
+        udid: None,
         tray: None,
         display_hidden: false,
         display_setup: false,

@@ -14,6 +14,10 @@
 //! holder's window handle tagged with a low 1 bit. It is set and cleared
 //! atomically, so a copy that merely looked (and still has the block open)
 //! never stops the next copy from claiming the device.
+//!
+//! An iPad that is this PC's display (a second monitor) is no longer
+//! mirrored, so nobody claims it; the window showing the display marks it
+//! instead, and automatic choice leaves it alone (the user can still pick it).
 
 use std::sync::{
     Mutex,
@@ -22,10 +26,13 @@ use std::sync::{
 
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE},
-        System::Memory::{
-            CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, OpenFileMappingW,
-            PAGE_READWRITE, UnmapViewOfFile,
+        Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, INVALID_HANDLE_VALUE},
+        System::{
+            Memory::{
+                CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, OpenFileMappingW,
+                PAGE_READWRITE, UnmapViewOfFile,
+            },
+            Threading::{CreateMutexW, OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE},
         },
     },
     core::HSTRING,
@@ -137,6 +144,62 @@ pub fn held_here(udid: &str) -> bool {
     OWN.lock().unwrap().iter().any(|u| u == udid)
 }
 
+/// A named object that exists while this copy holds it.
+#[derive(Debug)]
+pub struct Named(isize);
+
+impl Named {
+    /// Create `name`: `None` if something already holds it.
+    pub fn create(name: &str) -> Option<Named> {
+        unsafe {
+            let h = CreateMutexW(None, false, &HSTRING::from(name)).ok()?;
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                let _ = CloseHandle(h);
+                return None;
+            }
+            Some(Named(h.0 as isize))
+        }
+    }
+
+    /// Whether some copy holds `name`.
+    pub fn exists(name: &str) -> bool {
+        unsafe {
+            match OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, &HSTRING::from(name)) {
+                Ok(h) => {
+                    let _ = CloseHandle(h);
+                    true
+                }
+                Err(_) => false,
+            }
+        }
+    }
+}
+
+impl Drop for Named {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(HANDLE(self.0 as *mut _));
+        }
+    }
+}
+
+fn showing_name(udid: &str) -> String {
+    format!(r"Local\Mirrorly.Showing.{udid}")
+}
+
+/// Mark `udid` as this PC's display while the result is held.
+pub fn mark_showing(udid: &str) -> Option<Named> {
+    if !valid_udid(udid) {
+        return None;
+    }
+    Named::create(&showing_name(udid))
+}
+
+/// Whether `udid` is this PC's display (in any copy of Mirrorly).
+pub fn showing(udid: &str) -> bool {
+    valid_udid(udid) && Named::exists(&showing_name(udid))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,6 +248,27 @@ mod tests {
         OWN.lock().unwrap().push(udid.clone());
         drop(claim);
         assert_eq!(window_elsewhere(&udid), None, "let go");
+    }
+
+    #[test]
+    fn the_display_mark() {
+        let udid = id("showing");
+        assert!(!showing(&udid));
+        let mark = mark_showing(&udid).expect("unmarked");
+        assert!(showing(&udid));
+        drop(mark);
+        assert!(!showing(&udid));
+    }
+
+    #[test]
+    fn a_named_object_is_held_once() {
+        let name = format!(r"Local\Mirrorly.Test.{}", std::process::id());
+        assert!(!Named::exists(&name));
+        let first = Named::create(&name).expect("free");
+        assert!(Named::exists(&name));
+        assert!(Named::create(&name).is_none(), "held");
+        drop(first);
+        assert!(!Named::exists(&name));
     }
 
     #[test]

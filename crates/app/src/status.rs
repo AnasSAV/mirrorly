@@ -26,7 +26,11 @@ pub fn describe(ev: &DeviceEvent) -> Option<Page> {
         }
         DeviceEvent::Disconnected(reason) if reason.contains(device::conn::IN_ANOTHER_WINDOW) => Some(page(
             "Open in another window",
-            "Another Mirrorly window is mirroring this iPhone. Use that window, or pick another iPhone here.",
+            "Another Mirrorly window is mirroring it. Use that window, or pick another iPhone here.",
+        )),
+        DeviceEvent::Disconnected(reason) if reason.contains(device::conn::SHOWING_DISPLAY) => Some(page(
+            "Your iPad is a display",
+            "It is showing this PC's screen. Pick it to mirror it anyway, or pick another device.",
         )),
         DeviceEvent::Disconnected(reason) => Some(problem(reason)),
     }

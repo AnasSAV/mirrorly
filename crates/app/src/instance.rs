@@ -5,50 +5,13 @@
 
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, RECT},
-        System::Threading::{CreateMutexW, OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE},
+        Foundation::{HWND, RECT},
         UI::WindowsAndMessaging::{FindWindowW, GetWindowRect, IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow},
     },
     core::HSTRING,
 };
 
-/// A named object that exists while this copy holds it.
-pub struct Named(isize);
-
-impl Named {
-    /// Create `name`: `None` if something already holds it.
-    pub fn create(name: &str) -> Option<Named> {
-        unsafe {
-            let h = CreateMutexW(None, false, &HSTRING::from(name)).ok()?;
-            if GetLastError() == ERROR_ALREADY_EXISTS {
-                let _ = CloseHandle(h);
-                return None;
-            }
-            Some(Named(h.0 as isize))
-        }
-    }
-
-    /// Whether some copy holds `name`.
-    pub fn exists(name: &str) -> bool {
-        unsafe {
-            match OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, &HSTRING::from(name)) {
-                Ok(h) => {
-                    let _ = CloseHandle(h);
-                    true
-                }
-                Err(_) => false,
-            }
-        }
-    }
-}
-
-impl Drop for Named {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = CloseHandle(HANDLE(self.0 as *mut _));
-        }
-    }
-}
+pub use device::claim::Named;
 
 /// The iPad display: one virtual monitor and one port for the whole PC, so
 /// one window at a time.
@@ -116,16 +79,5 @@ mod tests {
     fn log_files_are_numbered() {
         assert_eq!(log_file(1), "Mirrorly.log");
         assert_eq!(log_file(2), "Mirrorly-2.log");
-    }
-
-    #[test]
-    fn a_named_object_is_held_once() {
-        let name = format!(r"Local\Mirrorly.Test.{}", std::process::id());
-        assert!(!Named::exists(&name));
-        let first = Named::create(&name).expect("free");
-        assert!(Named::exists(&name));
-        assert!(Named::create(&name).is_none(), "held");
-        drop(first);
-        assert!(!Named::exists(&name));
     }
 }

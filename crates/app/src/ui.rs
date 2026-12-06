@@ -303,6 +303,8 @@ impl Ui {
             let how = if p.usb { "Plugged in" } else { "Wi-Fi, when nearby" };
             let detail = if p.elsewhere {
                 "Open in another window: click to go there".to_string()
+            } else if p.display && !over_new {
+                "This PC's display: click to mirror it anyway".to_string()
             } else if over_new {
                 "Mirror it in a new window".to_string()
             } else if p.ios_version.is_empty() {

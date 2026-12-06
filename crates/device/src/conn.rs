@@ -61,15 +61,21 @@ pub fn valid_udid(udid: &str) -> bool {
 /// Said when the chosen device is mirrored in another Mirrorly window.
 pub const IN_ANOTHER_WINDOW: &str = "is open in another Mirrorly window";
 
+/// Said when the only device left is this PC's display (automatic choice
+/// leaves it alone; the user can still pick it).
+pub const SHOWING_DISPLAY: &str = "is this PC's display; pick it to mirror it anyway";
+
 /// Which of the USB-attached devices (`usb`, by id) to use: the chosen one
 /// (`target`), or the only one plugged in. Devices another window holds
-/// (`taken`) don't count; when several are left, the one this window
-/// already holds (`held`) wins.
+/// (`taken`) never count; without a choice, neither does this PC's display
+/// (`showing`). When several are left, the one this window already holds
+/// (`held`) wins.
 pub fn pick_usb<'a>(
     usb: &'a [String],
     target: Option<&str>,
     held: Option<&str>,
     taken: impl Fn(&str) -> bool,
+    showing: impl Fn(&str) -> bool,
 ) -> Result<&'a str> {
     if let Some(udid) = target {
         let Some(d) = usb.iter().find(|d| *d == udid) else {
@@ -80,9 +86,9 @@ pub fn pick_usb<'a>(
         }
         return Ok(d);
     }
-    let free: Vec<&String> = usb.iter().filter(|d| !taken(d)).collect();
+    let free: Vec<&String> = usb.iter().filter(|d| !taken(d) && !showing(d)).collect();
     match free.len() {
-        0 if !usb.is_empty() => bail!("no iPhone on USB that isn't already open in another Mirrorly window"),
+        0 if !usb.is_empty() => bail!("no iPhone on USB that is free to mirror"),
         0 => bail!("no iPhone on USB: plug it in, unlock it and tap Trust"),
         1 => Ok(free[0]),
         n => match free.iter().find(|d| Some(d.as_str()) == held) {
@@ -93,11 +99,11 @@ pub fn pick_usb<'a>(
 }
 
 /// The USB-attached device to use (see `pick_usb`), skipping devices other
-/// Mirrorly windows hold.
+/// Mirrorly windows hold and, unless chosen, this PC's display.
 pub async fn usb_device_for(target: Option<&str>, held: Option<&str>) -> Result<UsbmuxdDevice> {
     let usb = usb_devices().await?;
     let ids: Vec<String> = usb.iter().map(|d| d.udid.clone()).collect();
-    let pick = pick_usb(&ids, target, held, crate::claim::elsewhere)?.to_string();
+    let pick = pick_usb(&ids, target, held, crate::claim::elsewhere, crate::claim::showing)?.to_string();
     Ok(usb.into_iter().find(|d| d.udid == pick).expect("picked from this list"))
 }
 
@@ -220,33 +226,45 @@ mod tests {
         list.iter().map(|s| s.to_string()).collect()
     }
 
+    fn no(_: &str) -> bool {
+        false
+    }
+
     #[test]
     fn picks_the_only_free_device() {
-        let none = |_: &str| false;
-        assert_eq!(pick_usb(&ids(&["a"]), None, None, none).unwrap(), "a");
+        assert_eq!(pick_usb(&ids(&["a"]), None, None, no, no).unwrap(), "a");
         // The other is in another window: this one is the only choice.
-        assert_eq!(pick_usb(&ids(&["a", "b"]), None, None, |d| d == "a").unwrap(), "b");
-        let e = pick_usb(&ids(&["a", "b"]), None, None, none).unwrap_err().to_string();
+        assert_eq!(pick_usb(&ids(&["a", "b"]), None, None, |d| d == "a", no).unwrap(), "b");
+        let e = pick_usb(&ids(&["a", "b"]), None, None, no, no).unwrap_err().to_string();
         assert!(e.contains(SEVERAL_ON_USB), "{e}");
         // Several, but this window already has one of them.
-        assert_eq!(pick_usb(&ids(&["a", "b"]), None, Some("b"), none).unwrap(), "b");
+        assert_eq!(pick_usb(&ids(&["a", "b"]), None, Some("b"), no, no).unwrap(), "b");
     }
 
     #[test]
     fn nothing_free_is_not_a_choice() {
-        let e = pick_usb(&ids(&[]), None, None, |_| false).unwrap_err().to_string();
+        let e = pick_usb(&ids(&[]), None, None, no, no).unwrap_err().to_string();
         assert!(e.contains("no iPhone on USB"), "{e}");
-        let e = pick_usb(&ids(&["a"]), None, None, |_| true).unwrap_err().to_string();
+        let e = pick_usb(&ids(&["a"]), None, None, |_| true, no).unwrap_err().to_string();
         assert!(e.contains("no iPhone on USB"), "falls back to Wi-Fi: {e}");
         assert!(!e.contains(IN_ANOTHER_WINDOW), "{e}");
     }
 
     #[test]
+    fn the_display_is_left_alone_unless_chosen() {
+        let ipad = |d: &str| d == "ipad";
+        assert_eq!(pick_usb(&ids(&["ipad", "phone"]), None, None, no, ipad).unwrap(), "phone", "not a choice between two");
+        let e = pick_usb(&ids(&["ipad"]), None, None, no, ipad).unwrap_err().to_string();
+        assert!(e.contains("no iPhone on USB"), "{e}");
+        assert_eq!(pick_usb(&ids(&["ipad"]), Some("ipad"), None, no, ipad).unwrap(), "ipad", "the user picked it");
+    }
+
+    #[test]
     fn the_chosen_device() {
-        assert_eq!(pick_usb(&ids(&["a", "b"]), Some("b"), None, |_| false).unwrap(), "b");
-        let e = pick_usb(&ids(&["a"]), Some("b"), None, |_| false).unwrap_err().to_string();
+        assert_eq!(pick_usb(&ids(&["a", "b"]), Some("b"), None, no, no).unwrap(), "b");
+        let e = pick_usb(&ids(&["a"]), Some("b"), None, no, no).unwrap_err().to_string();
         assert!(e.contains("not plugged in"), "{e}");
-        let e = pick_usb(&ids(&["a", "b"]), Some("b"), None, |d| d == "b").unwrap_err().to_string();
+        let e = pick_usb(&ids(&["a", "b"]), Some("b"), None, |d| d == "b", no).unwrap_err().to_string();
         assert!(e.contains(IN_ANOTHER_WINDOW), "{e}");
     }
 }

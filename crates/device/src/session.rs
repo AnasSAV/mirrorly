@@ -21,7 +21,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use crate::{
     claim::{self, Claim},
     clipboard::{self, ClipCmd, ClipEvent},
-    conn::{IN_ANOTHER_WINDOW, NoDelayUsbmux, SEVERAL_ON_USB, open_tunnel, usb_device_for},
+    conn::{IN_ANOTHER_WINDOW, NoDelayUsbmux, SEVERAL_ON_USB, SHOWING_DISPLAY, open_tunnel, usb_device_for},
     ddi,
     feedback::{self, Feedback, RctlMode},
     hid::{self, HidStats, Indigo, Stamped, Uhs},
@@ -526,11 +526,17 @@ async fn prepare(
             if let Some(udid) = target {
                 paired.retain(|p| p.info.udid == udid);
             }
-            // Not one another window mirrors.
+            // Not one another window mirrors, nor (unless chosen) this PC's
+            // display.
             let before = paired.len();
-            paired.retain(|p| !claim::elsewhere(&p.info.udid));
-            if target.is_some() && before > 0 && paired.is_empty() {
-                bail!("this iPhone {IN_ANOTHER_WINDOW}");
+            let showing = |udid: &str| target.is_none() && claim::showing(udid);
+            let display_left = paired.iter().any(|p| showing(&p.info.udid) && !claim::elsewhere(&p.info.udid));
+            paired.retain(|p| !claim::elsewhere(&p.info.udid) && !showing(&p.info.udid));
+            if before > 0 && paired.is_empty() {
+                if display_left {
+                    bail!("the iPad {SHOWING_DISPLAY}");
+                }
+                bail!("{} {IN_ANOTHER_WINDOW}", if target.is_some() { "this iPhone" } else { "every iPhone" });
             }
             if paired.is_empty() {
                 return Err(usb_err.context("no Wi-Fi pairing yet: connect the iPhone by USB once"));
