@@ -40,6 +40,17 @@ pub async fn start(t: &mut Tunnel, display_id: i64) -> Result<MediaSession> {
         .await
         .context("connect com.apple.coredevice.displayservice (is the DDI installed?)")?;
 
+    // A stream an earlier session left running (Mirrorly closed or crashed
+    // without stopping it, a cable pulled, the PC asleep) keeps the device's
+    // cameras busy, black in the Camera app, for up to an hour: clear it.
+    match client.stop_media_stream().await {
+        Ok(r) => match stopped_streams(&r) {
+            0 => {}
+            n => tracing::info!("stopped {n} stream(s) an earlier session left running"),
+        },
+        Err(e) => tracing::debug!("clearing earlier streams: {e:?}"),
+    }
+
     let audio_udp = t.adapter.bind_udp(0).await?;
     let video_udp = t.adapter.bind_udp(0).await?;
 
@@ -108,6 +119,15 @@ pub async fn start(t: &mut Tunnel, display_id: i64) -> Result<MediaSession> {
     })
 }
 
+/// How many streams a `stopmediastream` answer says it stopped.
+fn stopped_streams(answer: &plist::Value) -> usize {
+    answer
+        .as_dictionary()
+        .and_then(|d| d.get("stoppedStreams"))
+        .and_then(|v| v.as_array())
+        .map_or(0, |a| a.len())
+}
+
 /// Depth-first search for an integer under `key`, accepting plain integers and
 /// Swift-codable `{"int": n}` / `{"uint": n}` wrappers.
 pub fn find_int(v: &plist::Value, key: &str) -> Option<i64> {
@@ -146,6 +166,18 @@ fn readable(e: idevice::IdeviceError) -> anyhow::Error {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn counts_the_streams_stopped() {
+        let answer = |streams: Vec<plist::Value>| {
+            let mut d = plist::Dictionary::new();
+            d.insert("stoppedStreams".into(), plist::Value::Array(streams));
+            plist::Value::Dictionary(d)
+        };
+        assert_eq!(super::stopped_streams(&answer(vec![plist::Value::Integer(3294285234u64.into())])), 1);
+        assert_eq!(super::stopped_streams(&answer(vec![])), 0);
+        assert_eq!(super::stopped_streams(&plist::Value::Dictionary(plist::Dictionary::new())), 0);
+    }
+
     #[test]
     fn device_errors_read_as_their_message() {
         // Shape of the iPadOS 26.1 reply (archive bytes trimmed).
