@@ -1081,6 +1081,20 @@ impl App {
         self.display = None;
         self.tray = None;
         self.release_all();
+        // Stop the stream on the device before the process ends: one left
+        // running keeps its cameras busy for an hour, or until it restarts.
+        // The window goes first, so closing feels immediate.
+        if let Some(w) = &self.window {
+            w.set_visible(false);
+        }
+        if let Some(b) = self.bar.as_mut() {
+            b.show(false);
+        }
+        if let Some(d) = &self.device
+            && !d.shutdown(Duration::from_secs(4))
+        {
+            tracing::warn!("closing with the stream on the device not confirmed stopped");
+        }
         self.slot.quit();
         el.exit();
     }

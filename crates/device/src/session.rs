@@ -109,7 +109,31 @@ pub struct DeviceHandle {
     target: watch::Sender<Option<String>>,
     pub keyframes: KeyframeRequester,
     pub hid_stats: Arc<HidStats>,
+    streaming: Arc<Streaming>,
     _thread: std::thread::JoinHandle<()>,
+}
+
+/// Whether a media stream is running on the device: set once it starts,
+/// cleared once it has been stopped, so the window can wait for that before
+/// the program ends.
+#[derive(Default)]
+struct Streaming {
+    on: Mutex<bool>,
+    changed: std::sync::Condvar,
+}
+
+impl Streaming {
+    fn set(&self, on: bool) {
+        *self.on.lock().unwrap() = on;
+        self.changed.notify_all();
+    }
+
+    /// Wait until no stream is running, at most `timeout`; true if none is.
+    fn wait_off(&self, timeout: Duration) -> bool {
+        let on = self.on.lock().unwrap();
+        let (on, _) = self.changed.wait_timeout_while(on, timeout, |on| *on).unwrap();
+        !*on
+    }
 }
 
 impl DeviceHandle {
@@ -134,6 +158,15 @@ impl DeviceHandle {
 
     pub fn wants_connection(&self) -> bool {
         *self.want.borrow()
+    }
+
+    /// Let go of the device before the program ends: stop the stream on it
+    /// and wait for that, at most `timeout`. A stream left running keeps the
+    /// device's cameras busy (black in the Camera app) for an hour, or until
+    /// the device restarts. True if no stream is left running.
+    pub fn shutdown(&self, timeout: Duration) -> bool {
+        self.want.send_replace(false);
+        self.streaming.wait_off(timeout)
     }
 
     /// Put PC files on the iPhone's clipboard and paste them into the open
@@ -188,7 +221,9 @@ pub fn start<S: MediaSink>(
     let hid_stats = Arc::new(HidStats::default());
     let (kf, stats) = (keyframes.clone(), hid_stats.clone());
     let on_event: Events = Arc::new(on_event);
+    let streaming = Arc::new(Streaming::default());
     let chans = Channels {
+        streaming: streaming.clone(),
         hid_rx: Arc::new(tokio::sync::Mutex::new(hid_rx)),
         hid_tx: hid_tx.clone(),
         clip_rx: Arc::new(tokio::sync::Mutex::new(clip_rx)),
@@ -204,7 +239,7 @@ pub fn start<S: MediaSink>(
             .expect("tokio runtime");
         rt.block_on(session_loop(sink, on_event, opts, chans, kf, stats));
     })?;
-    Ok(DeviceHandle { hid_tx, clip_tx, want, target, keyframes, hid_stats, _thread: thread })
+    Ok(DeviceHandle { hid_tx, clip_tx, want, target, keyframes, hid_stats, streaming, _thread: thread })
 }
 
 type Events = Arc<dyn Fn(DeviceEvent) + Send + Sync>;
@@ -219,6 +254,8 @@ struct Channels {
     want: watch::Receiver<bool>,
     /// The iPhone the user chose, if any.
     target: watch::Receiver<Option<String>>,
+    /// Whether a media stream is running on the device.
+    streaming: Arc<Streaming>,
 }
 
 /// Resolves when the user turns the connection off.
@@ -305,6 +342,7 @@ async fn run_once<S: MediaSink>(
         Err(e) => return (sink, format!("{e:#}")),
     };
     *keyframes.0.lock().unwrap() = Some(fb.clone());
+    chans.streaming.set(true);
 
     // The sink moves into the receive task for the session and comes back
     // when that task ends.
@@ -395,8 +433,14 @@ async fn run_once<S: MediaSink>(
     let mut sink = sink;
     sink.session_ended();
 
+    // Stop the stream on the device: one left running keeps its cameras busy.
     let mut client = m.client;
-    let _ = tokio::time::timeout(Duration::from_secs(1), client.stop_media_stream()).await;
+    match tokio::time::timeout(Duration::from_secs(3), client.stop_media_stream()).await {
+        Ok(Ok(_)) => tracing::info!("media stream stopped"),
+        Ok(Err(e)) => tracing::warn!("stopping the media stream failed: {e}"),
+        Err(_) => tracing::warn!("the device did not confirm the media stream stopped within 3 s"),
+    }
+    chans.streaming.set(false);
     drop(tunnel);
     (sink, reason)
 }
