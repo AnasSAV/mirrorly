@@ -790,6 +790,8 @@ struct Settle {
     slot: u64,
     was_busy: bool,
     asked_us: Option<u64>,
+    /// The shortest time to the next question.
+    gap_us: u64,
 }
 
 impl Settle {
@@ -800,13 +802,21 @@ impl Settle {
     /// In half a second: above that calm Home Screen (0.7 Mbit).
     const CALM_BITS: u64 = 1_000_000;
     const MIN_GAP_US: u64 = 5_000_000;
+    /// Questions that follow each other without the user touching anything
+    /// wait twice as long each time, up to this.
+    const MAX_GAP_US: u64 = 60_000_000;
+    /// The full picture is not movement, nor is what refines it: an iPad sent
+    /// 6-8 Mbit more until 2.5 s after the question. Counting that, it asked
+    /// every five seconds for ever.
+    const OWN_US: u64 = 4_000_000;
 
     fn new(now: u64) -> Self {
-        Self { slots: [0; 10], slot: now / Self::SLOT_US, was_busy: false, asked_us: None }
+        Self { slots: [0; 10], slot: now / Self::SLOT_US, was_busy: false, asked_us: None, gap_us: Self::MIN_GAP_US }
     }
 
     /// Count a packet; true when a full picture should be asked for now.
-    fn on_packet(&mut self, now: u64, len: usize) -> bool {
+    /// `last_input`: when the user last touched something.
+    fn on_packet(&mut self, now: u64, len: usize, last_input: u64) -> bool {
         let slot = now / Self::SLOT_US;
         let mut ask = false;
         if slot > self.slot {
@@ -817,15 +827,22 @@ impl Settle {
             }
             self.slot = slot;
             let recent: u64 = (1..=5).map(|b| self.slots[((slot + 10 - b) % 10) as usize]).sum();
-            let rested = self.asked_us.is_none_or(|t| now.saturating_sub(t) >= Self::MIN_GAP_US);
+            if self.asked_us.is_some_and(|t| last_input > t) {
+                self.gap_us = Self::MIN_GAP_US;
+            }
+            let since = self.asked_us.map(|t| now.saturating_sub(t));
+            let rested = since.is_none_or(|s| s >= self.gap_us);
             if self.was_busy && rested && recent <= Self::CALM_BITS {
                 self.was_busy = false;
+                let again = since.is_some_and(|s| s < 2 * self.gap_us) && self.asked_us.is_some_and(|t| last_input <= t);
+                self.gap_us = if again { (self.gap_us * 2).min(Self::MAX_GAP_US) } else { Self::MIN_GAP_US };
                 self.asked_us = Some(now);
                 ask = true;
             }
         }
         self.slots[(slot % 10) as usize] += len as u64 * 8;
-        if self.slots.iter().sum::<u64>() >= Self::BUSY_BITS {
+        let own = self.asked_us.is_some_and(|t| now.saturating_sub(t) < Self::OWN_US);
+        if !own && self.slots.iter().sum::<u64>() >= Self::BUSY_BITS {
             self.was_busy = true;
         }
         ask
@@ -917,7 +934,7 @@ async fn rx_loop<S: MediaSink>(
         fb.rx_state.on_packet(p.ssrc, p.sequence_number, p.timestamp);
         pkts_in_frame += 1;
         rate.on_packet(rx, dg.data.len(), p.marker, &fb);
-        if settle.on_packet(rx, dg.data.len()) {
+        if settle.on_packet(rx, dg.data.len(), st.stats.last_input_us.load(Relaxed)) {
             tracing::info!("video: the screen settled after heavy movement; asking for a full picture");
             fb.request_keyframe();
         }
@@ -1145,7 +1162,7 @@ mod tests {
         (0..(secs * 60.0) as u32)
             .filter(|_| {
                 *now += 16_667;
-                s.on_packet(*now, len)
+                s.on_packet(*now, len, 0)
             })
             .count() as u32
     }
@@ -1159,9 +1176,83 @@ mod tests {
             assert_eq!(feed(&mut s, &mut now, 30.0, 5.4), 0, "not while it still moves");
             assert_eq!(feed(&mut s, &mut now, 0.9, calm), 1, "soon after it stops");
             // The full picture arrives in a burst and must not count as movement.
-            assert!(!s.on_packet(now + 1, 215_000));
+            assert!(!s.on_packet(now + 1, 215_000, 0));
             assert_eq!(feed(&mut s, &mut now, 20.0, calm), 0);
         }
+    }
+
+    /// A Home Screen, recorded 2026-12-29, in kbit per 100 ms: a widget
+    /// changes; each full picture asked for is refined for two seconds; else
+    /// 170. That asked again every five seconds.
+    #[test]
+    fn refining_the_full_picture_is_not_movement() {
+        #[rustfmt::skip]
+        const WIDGET: [usize; 19] = [
+            223, 91, 175, 215, 228, 723, 506, 415, 568, 515, 510, 338, 323, 270, 166, 125, 166, 210, 85,
+        ];
+        #[rustfmt::skip]
+        const REFINED: [usize; 30] = [
+            906, 9, 9, 43, 352, 655, 277, 585, 340, 75, 700, 562, 408, 546, 153, 1144, 15, 41, 295, 147,
+            173, 214, 138, 173, 222, 90, 215, 173, 220, 88,
+        ];
+        let mut now = 0;
+        let mut s = Settle::new(now);
+        let mut asked = Vec::new();
+        let mut video: std::collections::VecDeque<usize> = WIDGET.into();
+        for slot in 0..3000 {
+            let kbit = video.pop_front().unwrap_or(170);
+            for _ in 0..4 {
+                now += 25_000;
+                if s.on_packet(now, kbit * 1000 / 8 / 4, 0) {
+                    asked.push(slot);
+                    video = REFINED.into();
+                }
+            }
+        }
+        assert_eq!(asked.len(), 1, "in five minutes: {asked:?}");
+    }
+
+    /// Whatever moves on its own is asked about less and less; the user's
+    /// next touch starts afresh.
+    #[test]
+    fn repeats_without_input_get_rarer() {
+        let mut now = 0;
+        let mut s = Settle::new(now);
+        let mut cycles = |s: &mut Settle, n, input: bool| {
+            let mut asked = 0;
+            for _ in 0..n * 60 {
+                // 1.5 s of movement, 1 s of rest.
+                let t = now % 2_500_000;
+                now += 16_667;
+                let mbit = if t < 1_500_000 { 5.4 } else { 0.2 };
+                asked += s.on_packet(now, (mbit * 1e6 / 8.0 / 60.0) as usize, if input { now } else { 0 }) as u32;
+            }
+            asked
+        };
+        let alone = cycles(&mut s, 300, false);
+        assert!((5..=9).contains(&alone), "{alone} in five minutes");
+        let used = cycles(&mut s, 60, true);
+        assert!(used >= 6, "{used} in a minute of use");
+    }
+
+    /// 1.5 Mbit/s, and 2.5 Mbit in the second after each full picture: this
+    /// asked every five seconds, over and over.
+    #[test]
+    fn its_own_picture_is_not_movement() {
+        let mut now = 0;
+        let mut s = Settle::new(now);
+        feed(&mut s, &mut now, 5.0, 5.4);
+        let mut asked = 0;
+        for _ in 0..20 {
+            let n = feed(&mut s, &mut now, 1.5, 1.5);
+            asked += n;
+            if n > 0 {
+                s.on_packet(now, 116_000, 0);
+                asked += feed(&mut s, &mut now, 1.0, 2.6);
+            }
+            asked += feed(&mut s, &mut now, 3.0, 1.5);
+        }
+        assert_eq!(asked, 1);
     }
 
     #[test]
@@ -1178,6 +1269,6 @@ mod tests {
         let mut s = Settle::new(now);
         feed(&mut s, &mut now, 3.0, 5.4);
         now += 4_000_000;
-        assert!(s.on_packet(now, 500));
+        assert!(s.on_packet(now, 500, 0));
     }
 }
