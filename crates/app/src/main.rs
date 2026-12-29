@@ -187,6 +187,8 @@ const DEFAULT_SIZE: usize = 2;
 const BEZEL: f64 = 6.0;
 /// The bar stays this long after the pointer leaves the window.
 const BAR_LINGER: Duration = Duration::from_millis(600);
+/// How long closing may wait for the device to stop streaming.
+const CLOSE_LIMIT: Duration = Duration::from_millis(2500);
 /// While the display page shows, how often to check for the iPad.
 const DISPLAY_POLL: Duration = Duration::from_millis(300);
 /// Opening the display on the iPad by itself: give up after this, and
@@ -1127,6 +1129,14 @@ impl App {
         self.display = None;
         self.tray = None;
         self.release_all();
+        // Let go of the device: gone from the screen first, as this can
+        // take a moment.
+        if let Some(d) = self.device.take() {
+            if let Some(w) = &self.window {
+                w.set_visible(false);
+            }
+            d.close(CLOSE_LIMIT);
+        }
         self.slot.quit();
         el.exit();
     }

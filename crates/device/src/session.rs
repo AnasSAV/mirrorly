@@ -3,7 +3,10 @@
 //! user disconnected (then it waits until asked to connect again).
 
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
     time::Duration,
 };
 
@@ -114,6 +117,7 @@ pub struct DeviceHandle {
     target: watch::Sender<Option<String>>,
     pub keyframes: KeyframeRequester,
     pub hid_stats: Arc<HidStats>,
+    idle: Arc<Idle>,
     _thread: std::thread::JoinHandle<()>,
 }
 
@@ -135,6 +139,15 @@ impl DeviceHandle {
     pub fn connect_to(&self, udid: Option<String>) {
         self.target.send_replace(udid);
         self.want.send_replace(true);
+    }
+
+    /// Disconnect before the program ends, so the device stops streaming.
+    /// Waits for that, but never longer than `limit`.
+    pub fn close(&self, limit: Duration) {
+        self.set_connected(false);
+        if !self.idle.wait(limit) {
+            tracing::warn!("closing without waiting any longer for the device");
+        }
     }
 
     pub fn wants_connection(&self) -> bool {
@@ -191,7 +204,8 @@ pub fn start<S: MediaSink>(
     let (target, target_rx) = watch::channel(None);
     let keyframes = KeyframeRequester::default();
     let hid_stats = Arc::new(HidStats::default());
-    let (kf, stats) = (keyframes.clone(), hid_stats.clone());
+    let idle = Arc::new(Idle::default());
+    let (kf, stats, idle2) = (keyframes.clone(), hid_stats.clone(), idle.clone());
     let on_event: Events = Arc::new(on_event);
     let chans = Channels {
         hid_rx: Arc::new(tokio::sync::Mutex::new(hid_rx)),
@@ -207,9 +221,25 @@ pub fn start<S: MediaSink>(
             .enable_all()
             .build()
             .expect("tokio runtime");
-        rt.block_on(session_loop(sink, on_event, opts, chans, kf, stats));
+        rt.block_on(session_loop(sink, on_event, opts, chans, kf, stats, idle2));
     })?;
-    Ok(DeviceHandle { hid_tx, clip_tx, want, target, keyframes, hid_stats, _thread: thread })
+    Ok(DeviceHandle { hid_tx, clip_tx, want, target, keyframes, hid_stats, idle, _thread: thread })
+}
+
+/// Whether the network thread has let go of the device, for `close`.
+#[derive(Default)]
+struct Idle(Mutex<bool>, Condvar);
+
+impl Idle {
+    fn set(&self, idle: bool) {
+        *self.0.lock().unwrap() = idle;
+        self.1.notify_all();
+    }
+
+    /// False if it isn't idle within `limit`.
+    fn wait(&self, limit: Duration) -> bool {
+        *self.1.wait_timeout_while(self.0.lock().unwrap(), limit, |idle| !*idle).unwrap().0
+    }
 }
 
 type Events = Arc<dyn Fn(DeviceEvent) + Send + Sync>;
@@ -242,6 +272,7 @@ async fn session_loop<S: MediaSink>(
     chans: Channels,
     keyframes: KeyframeRequester,
     stats: Arc<HidStats>,
+    idle: Arc<Idle>,
 ) {
     let on_event = |e: DeviceEvent| events(e);
     let hid_rx = chans.hid_rx.clone();
@@ -251,11 +282,13 @@ async fn session_loop<S: MediaSink>(
         // Disconnected by the user: wait to be asked again.
         if !*want.borrow_and_update() {
             on_event(DeviceEvent::Disconnected(USER_DISCONNECT.into()));
+            idle.set(true);
             while !*want.borrow_and_update() {
                 if want.changed().await.is_err() {
                     return;
                 }
             }
+            idle.set(false);
         }
         on_event(DeviceEvent::Status("Connecting…".into()));
         let (s, reason) = run_once(sink, &on_event, &events, &opts, &chans, &keyframes, &stats).await;
@@ -300,9 +333,21 @@ async fn run_once<S: MediaSink>(
     // Connecting can take seconds (Wi-Fi search): give up at once if the
     // user disconnects meanwhile.
     let target = chans.target.borrow().clone();
+    let starting = AtomicBool::new(false);
+    let work = prepare(on_event, opts, target.as_deref(), &starting);
+    tokio::pin!(work);
     let prepared = tokio::select! {
-        r = prepare(on_event, opts, target.as_deref()) => r,
-        _ = turned_off(chans.want.clone()) => return (sink, USER_DISCONNECT.into()),
+        r = &mut work => r,
+        _ = turned_off(chans.want.clone()) => {
+            // The device may be starting the stream right now: see that
+            // through, or it would go on without us.
+            if starting.load(Relaxed)
+                && let Ok(Ok(Ok(mut p))) = tokio::time::timeout(Duration::from_secs(1), work).await
+            {
+                media::stop(&mut p.media.client).await;
+            }
+            return (sink, USER_DISCONNECT.into());
+        }
     };
     let Prepared { mut tunnel, media: mut m, mut fb, info } = match prepared {
         Ok(Ok(p)) => p,
@@ -324,7 +369,10 @@ async fn run_once<S: MediaSink>(
         let (cancel_tx, cancel_rx) = oneshot::channel();
         let mut rx_task = tokio::spawn(rx_loop(rx, m.video.clone(), fb.clone(), opts.now_us, cancel_rx));
 
-        let hid = connect_hid(&mut tunnel, opts.hid_settle).await;
+        let hid = tokio::select! {
+            r = connect_hid(&mut tunnel, opts.hid_settle) => r,
+            _ = turned_off(chans.want.clone()) => Err(anyhow!(USER_DISCONNECT)),
+        };
         let (mut back, end) = match hid {
             Err(e) => {
                 let _ = cancel_tx.send(());
@@ -407,7 +455,7 @@ async fn run_once<S: MediaSink>(
             End::Over(reason) => break (back, reason),
             End::Throttled => {
                 let t = (opts.now_us)();
-                let _ = tokio::time::timeout(Duration::from_secs(1), m.client.stop_media_stream()).await;
+                media::stop(&mut m.client).await;
                 let again = tokio::time::timeout(Duration::from_secs(5), start_stream(&mut tunnel, opts)).await;
                 match again {
                     Ok(Ok((m2, fb2))) => (m, fb) = (m2, fb2),
@@ -427,8 +475,7 @@ async fn run_once<S: MediaSink>(
     let mut sink = rx.sink;
     sink.session_ended();
 
-    let mut client = m.client;
-    let _ = tokio::time::timeout(Duration::from_secs(1), client.stop_media_stream()).await;
+    media::stop(&mut m.client).await;
     drop(tunnel);
     (sink, reason)
 }
@@ -457,6 +504,7 @@ async fn prepare(
     on_event: &impl Fn(DeviceEvent),
     opts: &Options,
     target: Option<&str>,
+    starting: &AtomicBool,
 ) -> Result<Result<Prepared, String>> {
     let (mut t, info) = match usb_device_for(target).await {
         Ok(dev) => {
@@ -569,6 +617,7 @@ async fn prepare(
         return Ok(Err("Developer Disk Image installed; reconnecting".into()));
     }
 
+    starting.store(true, Relaxed);
     let (m, fb) = start_stream(&mut t, opts).await?;
     Ok(Ok(Prepared { tunnel: t, media: m, fb, info }))
 }
@@ -804,8 +853,7 @@ impl RateLog {
     }
 
     fn on_packet(&mut self, now: u64, len: usize, end_of_frame: bool, fb: &Feedback) {
-        use std::sync::atomic::Ordering::Relaxed;
-        let st = &fb.rx_state;
+            let st = &fb.rx_state;
         let len = len as u64;
         self.bytes += len;
         self.frame_bytes += len;
@@ -846,7 +894,6 @@ async fn rx_loop<S: MediaSink>(
     now_us: fn() -> u64,
     mut cancel: oneshot::Receiver<()>,
 ) -> (Rx<S>, End) {
-    use std::sync::atomic::Ordering::Relaxed;
     let mut pkts_in_frame = 0u32;
     let mut rate = RateLog::new(now_us());
     let mut settle = Settle::new(now_us());
@@ -948,7 +995,27 @@ async fn read_info(provider: &NoDelayUsbmux, udid: &str) -> Result<DeviceInfo> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Check, Settle, Throttle};
+    use super::{Check, Idle, Settle, Throttle};
+    use std::{sync::Arc, time::Duration};
+
+    #[test]
+    fn closing_waits_for_the_device_but_not_forever() {
+        let ms = Duration::from_millis;
+        let idle = Arc::new(Idle::default());
+        let t = std::time::Instant::now();
+        assert!(!idle.wait(ms(50)), "still busy: gives up");
+        assert!(t.elapsed() < ms(1000));
+        let other = idle.clone();
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(ms(30));
+            other.set(true);
+        });
+        let t = std::time::Instant::now();
+        assert!(idle.wait(ms(5000)));
+        assert!(t.elapsed() < ms(2000), "returns as soon as it is idle");
+        thread.join().unwrap();
+        assert!(idle.wait(ms(0)));
+    }
 
     /// One second of video per `(Mbit/s, fps)`. Full pictures come back
     /// `picture` bytes large. Returns the questions, and the seconds of the
