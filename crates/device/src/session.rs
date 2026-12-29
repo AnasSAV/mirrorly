@@ -256,6 +256,14 @@ struct Channels {
     target: watch::Receiver<Option<String>>,
 }
 
+/// The panel in points.
+fn points(info: &DeviceInfo) -> (f64, f64) {
+    // iPads and the narrower iPhones have two pixels to a point.
+    let two = info.product_type.starts_with("iPad") || info.screen_w.min(info.screen_h) < 1000;
+    let scale = if two { 2.0 } else { 3.0 };
+    (info.screen_w as f64 / scale, info.screen_h as f64 / scale)
+}
+
 /// Resolves when the user turns the connection off.
 async fn turned_off(mut want: watch::Receiver<bool>) {
     while *want.borrow_and_update() {
@@ -394,11 +402,12 @@ async fn run_once<S: MediaSink>(
                     _ => hid::TouchPath::Uhs,
                 };
                 tracing::info!("touch path: {touch_path:?}");
+                let panel = points(&info);
                 let mut hid_task = tokio::spawn(async move {
                     let mut rx = rx_q.lock().await;
                     // Drop anything queued before input was possible.
                     while rx.try_recv().is_ok() {}
-                    hid::run(uhs, indigo, &mut rx, now_us, stats2, touch_path).await
+                    hid::run(uhs, indigo, &mut rx, now_us, stats2, touch_path, panel).await
                 });
                 if clip_task.is_none() {
                     let ev = events.clone();
@@ -427,6 +436,7 @@ async fn run_once<S: MediaSink>(
                     }
                     // The user disconnected: stop streaming, let go of the phone.
                     _ = turned_off(chans.want.clone()) => {
+                        let_go(stats).await;
                         hid_task.abort();
                         let _ = cancel_tx.send(());
                         let (s, _) = rx_task.await.expect("receive task panicked");
@@ -478,6 +488,17 @@ async fn run_once<S: MediaSink>(
     media::stop(&mut m.client).await;
     drop(tunnel);
     (sink, reason)
+}
+
+/// Give releases already queued (a finger, a key) a moment to go out, so
+/// nothing stays pressed on the device.
+async fn let_go(stats: &HidStats) {
+    for _ in 0..10 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        if !stats.held.load(Relaxed) {
+            return;
+        }
+    }
 }
 
 /// Resolves once the iPhone (the chosen one, or any) is plugged in.
@@ -1012,8 +1033,24 @@ async fn read_info(provider: &NoDelayUsbmux, udid: &str) -> Result<DeviceInfo> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Check, Idle, Settle, Throttle};
+    use super::{Check, DeviceInfo, Idle, Settle, Throttle, Transport, points};
     use std::{sync::Arc, time::Duration};
+
+    #[test]
+    fn panel_in_points() {
+        let device = |product_type: &str, screen_w, screen_h| DeviceInfo {
+            udid: String::new(),
+            name: String::new(),
+            product_type: product_type.into(),
+            ios_version: String::new(),
+            screen_w,
+            screen_h,
+            transport: Transport::Usb,
+        };
+        assert_eq!(points(&device("iPad14,6", 2048, 2732)), (1024.0, 1366.0));
+        assert_eq!(points(&device("iPhone12,1", 828, 1792)), (414.0, 896.0));
+        assert_eq!(points(&device("iPhone15,2", 1179, 2556)), (393.0, 852.0));
+    }
 
     #[test]
     fn closing_waits_for_the_device_but_not_forever() {

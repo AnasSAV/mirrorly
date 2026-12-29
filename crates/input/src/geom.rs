@@ -232,6 +232,16 @@ impl Mapper {
         Some(self.rotation.picture_to_panel(u, v))
     }
 
+    /// A distance in window pixels as a distance in panel units.
+    pub fn panel_delta(&self, dx: f64, dy: f64) -> (f64, f64) {
+        if self.view.w <= 0.0 || self.view.h <= 0.0 {
+            return (0.0, 0.0);
+        }
+        let (x0, y0) = self.rotation.picture_to_panel(0.0, 0.0);
+        let (x1, y1) = self.rotation.picture_to_panel(dx / self.view.w, dy / self.view.h);
+        (x1 - x0, y1 - y0)
+    }
+
     /// Panel coordinates (0..1) -> window pixels, for drawing overlays.
     pub fn to_window(&self, x: f64, y: f64) -> (f64, f64) {
         let (u, v) = self.rotation.panel_to_picture(x, y);
@@ -300,6 +310,15 @@ mod tests {
         assert!(close(m.to_panel(50.0, 500.0, true).unwrap(), (0.0, 1.0)));
         let (wx, wy) = m.to_window(0.5, 0.5);
         assert!(close((wx, wy), (200.0, 200.0)));
+    }
+
+    #[test]
+    fn panel_delta_matches_moving_the_point() {
+        for rotation in ALL {
+            let m = Mapper { view: Rect { x: 10.0, y: 20.0, w: 400.0, h: 300.0 }, rotation };
+            let (a, b) = (m.to_panel(110.0, 120.0, false).unwrap(), m.to_panel(150.0, 90.0, false).unwrap());
+            assert!(close(m.panel_delta(40.0, -30.0), (b.0 - a.0, b.1 - a.1)), "{rotation:?}");
+        }
     }
 
     fn near(a: [f32; 4], b: [f64; 4]) -> bool {

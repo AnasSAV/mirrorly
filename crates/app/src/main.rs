@@ -210,9 +210,6 @@ enum Opening {
 }
 /// One wheel notch moves the finger this far (fraction of the screen height).
 const SCROLL_PER_NOTCH: f64 = 0.12;
-/// A wheel scroll gesture lasts about this long; notches arriving meanwhile
-/// are added to the next one.
-const SCROLL_BUSY: Duration = Duration::from_millis(130);
 
 struct App {
     args: Args,
@@ -238,8 +235,6 @@ struct App {
     /// Pointer position on the bar, while it is there.
     bar_cursor: Option<(f64, f64)>,
     hide_bar_at: Option<Instant>,
-    scroll_busy_until: Instant,
-    scroll_pending: f64,
     /// Fetched from the iPhone's clipboard, offered on the bar's chip.
     shelf_files: Vec<std::path::PathBuf>,
     /// The apps on the connected phone that can keep documents, once it
@@ -1247,6 +1242,7 @@ impl App {
 
     /// Lift everything the phone thinks is held (focus loss, disconnect).
     fn release_all(&mut self) {
+        self.send(HidEvent::ScrollEnd);
         if let Some(ev) = self.gesture.up(None) {
             self.send(ev);
         }
@@ -1363,24 +1359,18 @@ impl App {
         self.slot.request_redraw();
     }
 
-    /// Mouse wheel: a short finger drag, so lists scroll as on the phone.
-    fn wheel(&mut self, notches: f64) {
-        self.scroll_pending += notches;
-        if Instant::now() < self.scroll_busy_until || self.scroll_pending == 0.0 {
-            return;
-        }
+    /// Mouse wheel: a finger drag, so lists scroll as on the phone. Steps
+    /// right and down; the device thread joins them to one smooth drag.
+    fn wheel(&mut self, right: f64, down: f64) {
         let (m, _) = self.mapper();
-        let start = m.to_panel(self.cursor.0, self.cursor.1, false);
-        let dy_px = self.scroll_pending * SCROLL_PER_NOTCH * m.view.h;
-        let end = m.to_panel(self.cursor.0, self.cursor.1 + dy_px, true);
-        self.scroll_pending = 0.0;
-        let (Some(s), Some(e)) = (start, end) else { return };
-        self.scroll_busy_until = Instant::now() + SCROLL_BUSY;
+        let Some(s) = m.to_panel(self.cursor.0, self.cursor.1, false) else { return };
+        // The same distance on the screen either way.
+        let (dx, dy) = m.panel_delta(right * SCROLL_PER_NOTCH * m.view.h, down * SCROLL_PER_NOTCH * m.view.h);
         self.send(HidEvent::Scroll {
             x: input::geom::to_u16(s.0),
             y: input::geom::to_u16(s.1),
-            dx: e.0 - s.0,
-            dy: e.1 - s.1,
+            dx,
+            dy,
         });
     }
 }
@@ -1640,16 +1630,21 @@ impl ApplicationHandler<UserEvent> for App {
                 self.update_hover();
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                let notches = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => y as f64,
-                    MouseScrollDelta::PixelDelta(p) => p.y / 120.0,
+                let (tilt, notches) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => (x as f64, y as f64),
+                    MouseScrollDelta::PixelDelta(p) => (p.x / 120.0, p.y / 120.0),
                 };
                 if self.modifiers.control_key() {
+                    if notches == 0.0 {
+                        return;
+                    }
                     let n = SIZES.len();
                     self.size_level = if notches > 0.0 { (self.size_level + 1).min(n - 1) } else { self.size_level.saturating_sub(1) };
                     self.apply_size();
                 } else {
-                    self.wheel(notches);
+                    // Shift turns the wheel sideways, as in Windows programs.
+                    let shift = self.modifiers.shift_key();
+                    if shift { self.wheel(notches + tilt, 0.0) } else { self.wheel(tilt, notches) }
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
@@ -1988,8 +1983,6 @@ fn main() -> Result<()> {
         bar: None,
         bar_cursor: None,
         hide_bar_at: None,
-        scroll_busy_until: Instant::now(),
-        scroll_pending: 0.0,
         shelf_files: Vec::new(),
         doc_apps: None,
         settings_waiting: false,

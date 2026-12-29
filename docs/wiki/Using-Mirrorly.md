@@ -5,7 +5,7 @@
 | Do this | To |
 |---|---|
 | **Click** / **drag** on the screen | Tap / swipe |
-| **Mouse wheel** | Scroll |
+| **Mouse wheel** (with **Shift** or a tilting wheel: sideways) | Scroll |
 | **Drag up from the very bottom edge** | Go Home; pause before letting go for the App Switcher. Works in landscape too. |
 | **Drag down from the top edge** | Notification Center (left) or Control Center (right) |
 | **Right-click** | Go Home |

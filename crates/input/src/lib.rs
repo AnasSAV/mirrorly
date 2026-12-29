@@ -7,6 +7,7 @@
 pub mod geom;
 pub mod gesture;
 pub mod keys;
+pub mod scroll;
 
 /// One thing to deliver to the phone. Coordinates are the phone panel's
 /// native (portrait) space normalized to 0..=65535.
@@ -27,10 +28,12 @@ pub enum HidEvent {
     /// Scripted bottom-edge swipe-and-hold that opens the App Switcher:
     /// from `side`, `travel` (fraction of the panel) inwards, then a pause.
     AppSwitcher { side: Side, travel: f64 },
-    /// Mouse-wheel scroll: a short finger drag from (x, y) moving by
-    /// (dx, dy), in panel units (0..1), held still before lifting so the
-    /// content scrolls without flinging.
+    /// One mouse-wheel step with the pointer at (x, y), moving the content
+    /// by (dx, dy), in panel units (0..1). Steps that follow each other are
+    /// one finger drag, see [`scroll`].
     Scroll { x: u16, y: u16, dx: f64, dy: f64 },
+    /// End a wheel scroll now, if one is going on.
+    ScrollEnd,
 }
 
 /// An edge of the phone panel (its native portrait space).
