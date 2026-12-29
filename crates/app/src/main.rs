@@ -1354,6 +1354,25 @@ impl App {
         self.sync_bar();
     }
 
+    /// The touch indicator goes with the phone's next frames (present
+    /// thread), but a still screen sends none: hide it here once it is due.
+    /// Returns when to look again.
+    fn expire_indicator(&self, now: Instant) -> Option<Instant> {
+        let left = {
+            let mut v = self.shared.view.lock().unwrap();
+            let left = present::indicator_left_us(v.indicator, now_us())?;
+            if left == 0 {
+                v.indicator = None;
+            }
+            left
+        };
+        if left == 0 {
+            self.slot.request_redraw();
+            return None;
+        }
+        Some(now + Duration::from_micros(left))
+    }
+
     fn set_indicator(&self, f: impl FnOnce(&mut Option<Indicator>)) {
         f(&mut self.shared.view.lock().unwrap().indicator);
         self.slot.request_redraw();
@@ -1396,6 +1415,7 @@ impl ApplicationHandler<UserEvent> for App {
             self.shared.chrome.lock().unwrap().toast = None;
             self.slot.request_redraw();
         }
+        let dot = self.expire_indicator(now);
         // The bar shows what is current (copied files, Connect).
         self.sync_bar();
         // Bar animation: about 120 steps a second while it runs.
@@ -1409,7 +1429,7 @@ impl ApplicationHandler<UserEvent> for App {
             Some(Opening::Tapped(..)) => Some(now + Duration::from_millis(10)),
             _ => (self.display.is_some() && (!self.display_hidden || self.opening.is_some())).then(|| now + DISPLAY_POLL),
         };
-        el.set_control_flow(match [self.hide_bar_at, self.toast_until, frame, display_poll].into_iter().flatten().min() {
+        el.set_control_flow(match [self.hide_bar_at, self.toast_until, frame, display_poll, dot].into_iter().flatten().min() {
             Some(t) => ControlFlow::WaitUntil(t),
             None => ControlFlow::Wait,
         });
