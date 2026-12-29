@@ -2,7 +2,10 @@
 //! the same clientSessionID, as Device Hub does) and pull the RTCP parameters
 //! out of the device's answer.
 
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result};
 use idevice::{
@@ -19,6 +22,8 @@ use crate::conn::{Tunnel, ms};
 /// What *we* support, not the device's mask (value from Device Hub captures,
 /// via idevice's tools).
 const CLIENT_SUPPORTED_FEATURES: u64 = 140;
+
+const STOP_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub struct MediaSession {
     pub client: DisplayServiceClient<Box<dyn ReadWrite>>,
@@ -40,6 +45,51 @@ pub async fn start(t: &mut Tunnel, display_id: i64) -> Result<MediaSession> {
         .await
         .context("connect com.apple.coredevice.displayservice (is the DDI installed?)")?;
 
+    match negotiate(t, &mut client, display_id).await {
+        Ok(n) => Ok(MediaSession {
+            client,
+            video: Arc::new(n.video),
+            _audio_drain: n.audio_drain,
+            our_ssrc: n.our_ssrc,
+            device_ssrc: n.device_ssrc,
+            rtcp_port: n.rtcp_port,
+            answer: n.answer,
+            start_ms: ms(started),
+        }),
+        Err(e) => {
+            // The audio stream may be up already.
+            stop(&mut client).await;
+            Err(e)
+        }
+    }
+}
+
+/// Stop every stream of this client, and with them the virtual display the
+/// device made for the picture. Without this the device keeps both after
+/// Mirrorly is gone. Takes a second at most.
+pub async fn stop(client: &mut DisplayServiceClient<Box<dyn ReadWrite>>) {
+    let started = Instant::now();
+    match tokio::time::timeout(STOP_TIMEOUT, client.stop_media_stream()).await {
+        Ok(Ok(_)) => tracing::info!("media stream stopped in {:.0} ms", ms(started)),
+        Ok(Err(e)) => tracing::warn!("the media stream didn't stop: {}", readable(e)),
+        Err(_) => tracing::warn!("no answer to stopping the media stream"),
+    }
+}
+
+struct Negotiated {
+    video: UdpSocketHandle,
+    audio_drain: tokio::task::JoinHandle<()>,
+    our_ssrc: u32,
+    device_ssrc: Option<u32>,
+    rtcp_port: Option<u16>,
+    answer: plist::Value,
+}
+
+async fn negotiate(
+    t: &mut Tunnel,
+    client: &mut DisplayServiceClient<Box<dyn ReadWrite>>,
+    display_id: i64,
+) -> Result<Negotiated> {
     let audio_udp = t.adapter.bind_udp(0).await?;
     let video_udp = t.adapter.bind_udp(0).await?;
 
@@ -96,16 +146,7 @@ pub async fn start(t: &mut Tunnel, display_id: i64) -> Result<MediaSession> {
     // Nobody reads the audio; drain it so jktcp's unbounded queue can't grow.
     let audio_drain = tokio::spawn(async move { while audio_udp.recv().await.is_ok() {} });
 
-    Ok(MediaSession {
-        client,
-        video: Arc::new(video_udp),
-        _audio_drain: audio_drain,
-        our_ssrc,
-        device_ssrc,
-        rtcp_port,
-        answer,
-        start_ms: ms(started),
-    })
+    Ok(Negotiated { video: video_udp, audio_drain, our_ssrc, device_ssrc, rtcp_port, answer })
 }
 
 /// Depth-first search for an integer under `key`, accepting plain integers and

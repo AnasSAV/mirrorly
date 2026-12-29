@@ -28,6 +28,9 @@ pub enum Msg {
 pub struct Recording {
     pub tx: mpsc::Sender<Msg>,
     pub path: PathBuf,
+    /// The picture size the file is made for: a stream that changes shape
+    /// can't continue in it.
+    pub size: (u32, u32),
     /// The recorder thread (joined on quit, so the file gets finished).
     pub thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -87,7 +90,7 @@ pub fn start(width: u32, height: u32, rotation: Rotation, done: impl FnOnce(Resu
         done(r);
     })?;
     tracing::info!("recording to {}", path.display());
-    Ok(Recording { tx, path, thread: Some(thread) })
+    Ok(Recording { tx, path, size: (width, height), thread: Some(thread) })
 }
 
 /// An NV12 picture read back from the GPU (Y rows, then UV rows, tightly

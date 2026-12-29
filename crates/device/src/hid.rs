@@ -10,7 +10,7 @@ use std::{
     collections::BinaryHeap,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
     time::Duration,
 };
@@ -23,7 +23,11 @@ use idevice::{
         TOUCHSCREEN_STATE_CONTACT, TOUCHSCREEN_STATE_RELEASE, UniversalHidServiceClient,
     },
 };
-use input::{EdgePhase, HidEvent, Side};
+use input::{
+    EdgePhase, HidEvent, Side,
+    geom::to_u16,
+    scroll::{self, Finger, Scroller},
+};
 use tokio::{sync::mpsc, time::Instant};
 
 pub type Uhs = UniversalHidServiceClient<Box<dyn ReadWrite>>;
@@ -38,6 +42,10 @@ pub struct HidStats {
     pub coalesced: AtomicU64,
     /// Last window-event -> send-start delay, µs.
     pub last_queue_us: AtomicU64,
+    /// A finger, button or key is down, or a scripted gesture is running.
+    pub held: AtomicBool,
+    /// When input last went to the device, µs.
+    pub last_input_us: AtomicU64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -74,6 +82,7 @@ pub enum TouchPath {
     Indigo,
 }
 
+/// `size`: the panel in points.
 pub(crate) async fn run(
     mut uhs: Uhs,
     mut indigo: Indigo,
@@ -81,12 +90,19 @@ pub(crate) async fn run(
     now_us: fn() -> u64,
     stats: Arc<HidStats>,
     touch_path: TouchPath,
+    size: (f64, f64),
 ) -> Result<()> {
     let mut indigo_touch_down = false;
     let mut sched: BinaryHeap<Reverse<Due>> = BinaryHeap::new();
     let mut seq = 0u64;
     let mut batch = Vec::new();
     let mut touching = false;
+    let mut edge = false;
+    let mut keys: Vec<u16> = Vec::new();
+    stats.held.store(false, Relaxed);
+    let mut scroller = Scroller::new(size);
+    let mut fingers = Vec::new();
+    let mut scroll_at = Instant::now();
     loop {
         let next = sched.peek().map(|Reverse(d)| d.0);
         tokio::select! {
@@ -107,9 +123,29 @@ pub(crate) async fn run(
                     match ev {
                         HidEvent::Touch { .. } => touching = true,
                         HidEvent::Release { .. } => touching = false,
+                        HidEvent::Edge { phase, .. } => edge = phase != EdgePhase::End,
+                        HidEvent::Key { usage, down } => {
+                            keys.retain(|k| *k != usage);
+                            if down {
+                                keys.push(usage);
+                            }
+                        }
                         _ => {}
                     }
                     stats.last_queue_us.store(now_us().saturating_sub(t), Relaxed);
+                    stats.last_input_us.store(now_us(), Relaxed);
+                    match ev {
+                        // Not under a finger that is already down.
+                        HidEvent::Scroll { x, y, dx, dy } if !touching && !edge => {
+                            let at = (x as f64 / 65535.0, y as f64 / 65535.0);
+                            scroller.wheel(now_us(), at, (dx, dy));
+                            scroll_at = Instant::now();
+                        }
+                        // Letting go of a key (Shift, for sideways) is fine.
+                        HidEvent::Scroll { .. } | HidEvent::Key { down: false, .. } => {}
+                        _ => scroller.cancel(now_us(), &mut fingers),
+                    }
+                    send_fingers(&mut uhs, &mut indigo, &mut fingers, touch_path, &mut indigo_touch_down, &stats).await?;
                     let now = Instant::now();
                     for (delay, op) in expand(ev) {
                         let op = route_touch(op, touch_path, &mut indigo_touch_down);
@@ -129,10 +165,53 @@ pub(crate) async fn run(
                     let Reverse(Due(_, _, op)) = sched.pop().unwrap();
                     exec(&mut uhs, &mut indigo, op).await?;
                     stats.sent.fetch_add(1, Relaxed);
+                    stats.last_input_us.store(now_us(), Relaxed);
                 }
             }
+            _ = tokio::time::sleep_until(scroll_at), if scroller.active() => {
+                // From now, not from when this was due: after a stall the
+                // finger goes straight to where it should be.
+                scroller.tick(now_us(), &mut fingers);
+                scroll_at = Instant::now() + Duration::from_micros(scroll::TICK_US);
+                send_fingers(&mut uhs, &mut indigo, &mut fingers, touch_path, &mut indigo_touch_down, &stats).await?;
+                stats.last_input_us.store(now_us(), Relaxed);
+            }
         }
+        if let Some(b) = scroller.take_finished() {
+            tracing::info!(
+                "scrolled: {} wheel steps, {:.2} screens, {} ms, finger put back {} times",
+                b.steps,
+                b.distance,
+                b.us / 1000,
+                b.replaced
+            );
+        }
+        stats.held.store(touching || edge || scroller.active() || !keys.is_empty() || !sched.is_empty(), Relaxed);
     }
+}
+
+/// Send what the scroller wants, in order.
+async fn send_fingers(
+    uhs: &mut Uhs,
+    indigo: &mut Indigo,
+    fingers: &mut Vec<Finger>,
+    path: TouchPath,
+    down: &mut bool,
+    stats: &HidStats,
+) -> Result<()> {
+    for f in fingers.drain(..) {
+        exec(uhs, indigo, route_touch(finger_op(f), path, down)).await?;
+        stats.sent.fetch_add(1, Relaxed);
+    }
+    Ok(())
+}
+
+fn finger_op(f: Finger) -> Op {
+    let (contact, (x, y)) = match f {
+        Finger::At(x, y) => (true, (x, y)),
+        Finger::Up(x, y) => (false, (x, y)),
+    };
+    Op::Touch { contact, x: to_u16(x), y: to_u16(y) }
 }
 
 /// On the Indigo path, turn touchscreen samples into digitizer events:
@@ -189,32 +268,9 @@ fn expand(ev: HidEvent) -> Vec<(Duration, Op)> {
             ]
         }
         HidEvent::AppSwitcher { side, travel } => app_switcher_script(side, travel),
-        HidEvent::Scroll { x, y, dx, dy } => scroll_script(x, y, dx, dy),
+        // Handled by the scroller in `run`.
+        HidEvent::Scroll { .. } | HidEvent::ScrollEnd => Vec::new(),
     }
-}
-
-/// Wheel scroll: finger down, slide over 64 ms, rest 40 ms (kills the
-/// fling), lift.
-fn scroll_script(x: u16, y: u16, dx: f64, dy: f64) -> Vec<(Duration, Op)> {
-    const STEP_MS: u64 = 8;
-    const SLIDE_MS: u64 = 64;
-    const REST_MS: u64 = 40;
-    let at = |f: f64| {
-        let px = (x as f64 / 65535.0 + dx * f).clamp(0.0, 1.0);
-        let py = (y as f64 / 65535.0 + dy * f).clamp(0.0, 1.0);
-        ((px * 65535.0).round() as u16, (py * 65535.0).round() as u16)
-    };
-    let mut ops = vec![(Duration::ZERO, Op::Touch { contact: true, x, y })];
-    let mut t = STEP_MS;
-    while t <= SLIDE_MS {
-        let (px, py) = at(t as f64 / SLIDE_MS as f64);
-        ops.push((Duration::from_millis(t), Op::Touch { contact: true, x: px, y: py }));
-        t += STEP_MS;
-    }
-    let (ex, ey) = at(1.0);
-    ops.push((Duration::from_millis(SLIDE_MS + REST_MS), Op::Touch { contact: true, x: ex, y: ey }));
-    ops.push((Duration::from_millis(SLIDE_MS + REST_MS + STEP_MS), Op::Touch { contact: false, x: ex, y: ey }));
-    ops
 }
 
 /// Bottom-edge swipe to 30 % of the height over 400 ms, hold 800 ms,

@@ -84,7 +84,7 @@ struct Args {
     #[arg(long)]
     vsync: bool,
     /// RTCP RCTL report layout sent to the phone's encoder.
-    #[arg(long, value_enum, default_value_t = Rctl::Pmd3)]
+    #[arg(long, value_enum, default_value_t = Rctl::Idevice)]
     rctl: Rctl,
     /// Do not install the Developer Disk Image automatically.
     #[arg(long)]
@@ -170,6 +170,8 @@ enum UserEvent {
     DisplaySetup(Result<bool, String>),
     /// A screenshot or recording was saved (what to say), or not.
     Saved(Result<String, String>),
+    /// The stream's picture changed shape (present thread).
+    Geometry,
 }
 
 /// Probe taps: count, pause before each (screen must be still), hold.
@@ -185,6 +187,8 @@ const DEFAULT_SIZE: usize = 2;
 const BEZEL: f64 = 6.0;
 /// The bar stays this long after the pointer leaves the window.
 const BAR_LINGER: Duration = Duration::from_millis(600);
+/// How long closing may wait for the device to stop streaming.
+const CLOSE_LIMIT: Duration = Duration::from_millis(2500);
 /// While the display page shows, how often to check for the iPad.
 const DISPLAY_POLL: Duration = Duration::from_millis(300);
 /// Opening the display on the iPad by itself: give up after this, and
@@ -206,9 +210,6 @@ enum Opening {
 }
 /// One wheel notch moves the finger this far (fraction of the screen height).
 const SCROLL_PER_NOTCH: f64 = 0.12;
-/// A wheel scroll gesture lasts about this long; notches arriving meanwhile
-/// are added to the next one.
-const SCROLL_BUSY: Duration = Duration::from_millis(130);
 
 struct App {
     args: Args,
@@ -226,14 +227,14 @@ struct App {
     phone: Option<String>,
     link: Option<&'static str>,
     size_level: usize,
+    /// The picture shape (as displayed) the window was last sized for.
+    sized_for: Option<(f64, f64)>,
     /// Hover bar: a window of its own above the screen, shown while the
     /// pointer is over the mirror or the bar.
     bar: Option<bar::Bar>,
     /// Pointer position on the bar, while it is there.
     bar_cursor: Option<(f64, f64)>,
     hide_bar_at: Option<Instant>,
-    scroll_busy_until: Instant,
-    scroll_pending: f64,
     /// Fetched from the iPhone's clipboard, offered on the bar's chip.
     shelf_files: Vec<std::path::PathBuf>,
     /// The apps on the connected phone that can keep documents, once it
@@ -355,12 +356,22 @@ impl App {
             None => None,
         };
         self.shared.overlay.store(self.args.overlay, Relaxed);
+        let geometry_proxy = self.proxy.clone();
         self.threads.push(present::spawn(
             present::SendRenderer(renderer),
             self.slot.clone(),
             self.shared.clone(),
             lock.clone(),
-            present::PresentOpts { vsync: self.args.vsync, dot_radius: 14.0 * dpi, dpi_scale: dpi as f32, csv, qpc_to_us },
+            present::PresentOpts {
+                vsync: self.args.vsync,
+                dot_radius: 14.0 * dpi,
+                dpi_scale: dpi as f32,
+                csv,
+                qpc_to_us,
+                geometry_changed: Box::new(move || {
+                    let _ = geometry_proxy.send_event(UserEvent::Geometry);
+                }),
+            },
             now_us,
         )?);
 
@@ -437,12 +448,23 @@ impl App {
             let v = self.shared.view.lock().unwrap();
             (v.content(), v.bezel)
         };
+        self.sized_for = Some((cw, ch));
         let f = SIZES[self.size_level];
         let r = input::geom::fit(mw * f - 2.0 * b, mh * f - 2.0 * b, cw, ch);
         let _ = w.request_inner_size(PhysicalSize::new(
             (r.w + 2.0 * b).round() as u32,
             (r.h + 2.0 * b).round() as u32,
         ));
+    }
+
+    /// Resize only if the picture's displayed shape differs from what the
+    /// window was last sized for (a new device or stream shape), so a
+    /// reconnect of the same device keeps the window as it is.
+    fn fit_to_picture(&mut self) {
+        let content = self.shared.view.lock().unwrap().content();
+        if self.sized_for != Some(content) {
+            self.apply_size();
+        }
     }
 
     /// Ask Windows 11 to round the window's corners. (A window clip region
@@ -591,12 +613,19 @@ impl App {
             self.toast("Nothing to capture yet", 2.0);
             return;
         };
-        let (screen, rotation) = {
+        // The visible picture, as the view shows it. Inferred from this
+        // frame's own size, not the shared view's (which may lag a frame).
+        let coded = (frame.picture.width, frame.picture.height);
+        let (rect, rotation) = {
             let v = self.shared.view.lock().unwrap();
-            (v.screen, v.rotation)
+            let rect = input::geom::Source::infer(v.screen, coded, v.landscape_turn).and_then(|s| s.nv12_rect(coded));
+            (rect, v.rotation)
         };
-        let (w, h) = (screen.0.min(frame.picture.width) & !1, screen.1.min(frame.picture.height) & !1);
-        let picture = match self.read_back(&frame.picture, w, h) {
+        let Some(rect) = rect else {
+            self.toast("Nothing to capture yet", 2.0);
+            return;
+        };
+        let picture = match self.read_back(&frame.picture, rect) {
             Ok(p) => p,
             Err(e) => {
                 tracing::warn!("screenshot: {e:#}");
@@ -613,8 +642,20 @@ impl App {
         });
     }
 
-    /// The top-left `w` x `h` of a decoded picture, read back as NV12.
-    fn read_back(&self, pic: &video::DecodedPicture, w: u32, h: u32) -> Result<record::Nv12> {
+    /// A rectangle of a decoded picture (even origin and size), read back as
+    /// NV12.
+    fn read_back(&self, pic: &video::DecodedPicture, rect: input::geom::PixelRect) -> Result<record::Nv12> {
+        let input::geom::PixelRect { x, y, w, h } = rect;
+        anyhow::ensure!(
+            x % 2 == 0 && y % 2 == 0 && w % 2 == 0 && h % 2 == 0 && w > 0 && h > 0,
+            "read-back rectangle {rect:?} is not NV12-aligned"
+        );
+        anyhow::ensure!(
+            x + w <= pic.tex_width && y + h <= pic.tex_height,
+            "read-back rectangle {rect:?} is outside the {}x{} texture",
+            pic.tex_width,
+            pic.tex_height
+        );
         use windows::Win32::Graphics::{
             Direct3D11::{D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING},
             Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC},
@@ -637,7 +678,7 @@ impl App {
             device.CreateTexture2D(&desc, None, Some(&mut staging))?;
             let staging = staging.context("staging texture")?;
             // The decoder's texture array: one subresource per slice.
-            let area = D3D11_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 };
+            let area = D3D11_BOX { left: x, top: y, front: 0, right: x + w, bottom: y + h, back: 1 };
             ctx.CopySubresourceRegion(&staging, 0, 0, 0, 0, &pic.texture, pic.index, Some(&area));
             let mut map = D3D11_MAPPED_SUBRESOURCE::default();
             ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
@@ -706,12 +747,14 @@ impl App {
             self.toast("Connect your iPhone first", 3.0);
             return;
         }
-        let (screen, rotation) = {
+        // The stream's visible picture (the SPS is cropped to it); the
+        // panel's size until the first frame says otherwise.
+        let (size, rotation) = {
             let v = self.shared.view.lock().unwrap();
-            (v.screen, v.rotation)
+            (v.source().map_or(v.screen, |s| s.size()), v.rotation)
         };
         let proxy = self.proxy.clone();
-        let started = record::start(screen.0, screen.1, rotation, move |r| {
+        let started = record::start(size.0, size.1, rotation, move |r| {
             let r = r
                 .map(|(_, secs)| format!("Recording saved ({}:{:02}) to Videos › Mirrorly", secs as u64 / 60, secs as u64 % 60))
                 .map_err(|e| format!("recording: {e:#}"));
@@ -1081,6 +1124,14 @@ impl App {
         self.display = None;
         self.tray = None;
         self.release_all();
+        // Let go of the device: gone from the screen first, as this can
+        // take a moment.
+        if let Some(d) = self.device.take() {
+            if let Some(w) = &self.window {
+                w.set_visible(false);
+            }
+            d.close(CLOSE_LIMIT);
+        }
         self.slot.quit();
         el.exit();
     }
@@ -1097,6 +1148,42 @@ impl App {
         self.release_all();
         self.apply_size();
         self.slot.request_redraw();
+    }
+
+    /// The stream's picture changed shape: fit the window, drop touches made
+    /// under the old mapping, and end a recording that can't take the new
+    /// size (its file holds one picture size).
+    fn geometry_changed(&mut self) {
+        let size = self.shared.view.lock().unwrap().source().map(|s| s.size());
+        tracing::info!("picture shape changed: {}", self.shared.view.lock().unwrap().describe());
+        if let (Some(rec), Some(size)) = (&self.recording, size)
+            && rec.size != size
+        {
+            tracing::info!("recording ends: the picture went from {:?} to {size:?}", rec.size);
+            self.stop_recording();
+            self.toast("The picture changed shape: recording saved up to here", 4.0);
+        }
+        self.release_all();
+        self.fit_to_picture();
+        self.slot.request_redraw();
+    }
+
+    /// F8: the other way round for a stream whose raster is turned from the
+    /// panel (an iPad sending landscape). Only touches move: the picture
+    /// stays as it is. Nothing tells which way the stream is turned, so if
+    /// taps land in the wrong place, this is the fix.
+    fn cycle_touch_turn(&mut self) {
+        let (turn, applies) = {
+            let mut v = self.shared.view.lock().unwrap();
+            v.landscape_turn = v.landscape_turn.next();
+            (v.landscape_turn, v.source().is_some_and(|s| s.turn != input::geom::Rotation::R0))
+        };
+        tracing::info!("landscape stream touch turn now {}° (applies to this stream: {applies})", turn.degrees());
+        self.release_all();
+        self.toast(
+            if applies { format!("Touch mapping turned to {}°", turn.degrees()) } else { "Touch mapping only changes for a turned stream".into() },
+            2.0,
+        );
     }
 
     fn toggle_fullscreen(&mut self) {
@@ -1150,11 +1237,12 @@ impl App {
     fn app_switcher(&self) -> HidEvent {
         let v = self.shared.view.lock().unwrap();
         let travel = if v.is_tablet() { 0.45 } else { 0.30 };
-        HidEvent::AppSwitcher { side: v.rotation.bottom_side(), travel }
+        HidEvent::AppSwitcher { side: v.bottom_side(), travel }
     }
 
     /// Lift everything the phone thinks is held (focus loss, disconnect).
     fn release_all(&mut self) {
+        self.send(HidEvent::ScrollEnd);
         if let Some(ev) = self.gesture.up(None) {
             self.send(ev);
         }
@@ -1169,7 +1257,7 @@ impl App {
         let v = self.shared.view.lock().unwrap();
         let m = v.mapper();
         // Home / App Switcher swipes start at the bottom of what is shown.
-        (m, v.rotation.bottom_side())
+        (m, v.bottom_side())
     }
 
     /// The hover bar's controls, in its own client pixels.
@@ -1266,29 +1354,42 @@ impl App {
         self.sync_bar();
     }
 
+    /// The touch indicator goes with the phone's next frames (present
+    /// thread), but a still screen sends none: hide it here once it is due.
+    /// Returns when to look again.
+    fn expire_indicator(&self, now: Instant) -> Option<Instant> {
+        let left = {
+            let mut v = self.shared.view.lock().unwrap();
+            let left = present::indicator_left_us(v.indicator, now_us())?;
+            if left == 0 {
+                v.indicator = None;
+            }
+            left
+        };
+        if left == 0 {
+            self.slot.request_redraw();
+            return None;
+        }
+        Some(now + Duration::from_micros(left))
+    }
+
     fn set_indicator(&self, f: impl FnOnce(&mut Option<Indicator>)) {
         f(&mut self.shared.view.lock().unwrap().indicator);
         self.slot.request_redraw();
     }
 
-    /// Mouse wheel: a short finger drag, so lists scroll as on the phone.
-    fn wheel(&mut self, notches: f64) {
-        self.scroll_pending += notches;
-        if Instant::now() < self.scroll_busy_until || self.scroll_pending == 0.0 {
-            return;
-        }
+    /// Mouse wheel: a finger drag, so lists scroll as on the phone. Steps
+    /// right and down; the device thread joins them to one smooth drag.
+    fn wheel(&mut self, right: f64, down: f64) {
         let (m, _) = self.mapper();
-        let start = m.to_panel(self.cursor.0, self.cursor.1, false);
-        let dy_px = self.scroll_pending * SCROLL_PER_NOTCH * m.view.h;
-        let end = m.to_panel(self.cursor.0, self.cursor.1 + dy_px, true);
-        self.scroll_pending = 0.0;
-        let (Some(s), Some(e)) = (start, end) else { return };
-        self.scroll_busy_until = Instant::now() + SCROLL_BUSY;
+        let Some(s) = m.to_panel(self.cursor.0, self.cursor.1, false) else { return };
+        // The same distance on the screen either way.
+        let (dx, dy) = m.panel_delta(right * SCROLL_PER_NOTCH * m.view.h, down * SCROLL_PER_NOTCH * m.view.h);
         self.send(HidEvent::Scroll {
             x: input::geom::to_u16(s.0),
             y: input::geom::to_u16(s.1),
-            dx: e.0 - s.0,
-            dy: e.1 - s.1,
+            dx,
+            dy,
         });
     }
 }
@@ -1314,6 +1415,7 @@ impl ApplicationHandler<UserEvent> for App {
             self.shared.chrome.lock().unwrap().toast = None;
             self.slot.request_redraw();
         }
+        let dot = self.expire_indicator(now);
         // The bar shows what is current (copied files, Connect).
         self.sync_bar();
         // Bar animation: about 120 steps a second while it runs.
@@ -1327,7 +1429,7 @@ impl ApplicationHandler<UserEvent> for App {
             Some(Opening::Tapped(..)) => Some(now + Duration::from_millis(10)),
             _ => (self.display.is_some() && (!self.display_hidden || self.opening.is_some())).then(|| now + DISPLAY_POLL),
         };
-        el.set_control_flow(match [self.hide_bar_at, self.toast_until, frame, display_poll].into_iter().flatten().min() {
+        el.set_control_flow(match [self.hide_bar_at, self.toast_until, frame, display_poll, dot].into_iter().flatten().min() {
             Some(t) => ControlFlow::WaitUntil(t),
             None => ControlFlow::Wait,
         });
@@ -1399,6 +1501,10 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 return;
             }
+            UserEvent::Geometry => {
+                self.geometry_changed();
+                return;
+            }
             UserEvent::Phones(list) => {
                 self.shared.chrome.lock().unwrap().phones = list;
                 self.update_hover();
@@ -1432,15 +1538,12 @@ impl ApplicationHandler<UserEvent> for App {
                 if self.shared.chrome.lock().unwrap().welcome.take().is_some() {
                     onboarding::mark_done();
                 }
-                let screen_changed = {
-                    let mut v = self.shared.view.lock().unwrap();
-                    let changed = v.screen != (info.screen_w, info.screen_h);
-                    v.screen = (info.screen_w, info.screen_h);
-                    changed
-                };
-                if screen_changed {
-                    self.apply_size();
-                }
+                // The sink set the panel when the session started (so this
+                // can't tell by comparing); size for it unless the window
+                // already fits. The first frame may refine it (Geometry).
+                self.shared.view.lock().unwrap().screen = (info.screen_w, info.screen_h);
+                self.fit_to_picture();
+                tracing::info!("connected to a {}: {}", info.product_type, self.shared.view.lock().unwrap().describe());
                 let link = match info.transport {
                     device::Transport::Usb => "USB",
                     device::Transport::Wifi => "Wi-Fi",
@@ -1547,16 +1650,21 @@ impl ApplicationHandler<UserEvent> for App {
                 self.update_hover();
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                let notches = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => y as f64,
-                    MouseScrollDelta::PixelDelta(p) => p.y / 120.0,
+                let (tilt, notches) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => (x as f64, y as f64),
+                    MouseScrollDelta::PixelDelta(p) => (p.x / 120.0, p.y / 120.0),
                 };
                 if self.modifiers.control_key() {
+                    if notches == 0.0 {
+                        return;
+                    }
                     let n = SIZES.len();
                     self.size_level = if notches > 0.0 { (self.size_level + 1).min(n - 1) } else { self.size_level.saturating_sub(1) };
                     self.apply_size();
                 } else {
-                    self.wheel(notches);
+                    // Shift turns the wheel sideways, as in Windows programs.
+                    let shift = self.modifiers.shift_key();
+                    if shift { self.wheel(notches + tilt, 0.0) } else { self.wheel(tilt, notches) }
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
@@ -1622,6 +1730,7 @@ impl ApplicationHandler<UserEvent> for App {
                     KeyCode::F5 => Some("volup"),
                     KeyCode::F6 => Some("screenshot"),
                     KeyCode::F7 => Some("record"),
+                    KeyCode::F8 => Some("touch-turn"),
                     KeyCode::F9 => Some("probe"),
                     KeyCode::F10 => Some("stats"),
                     KeyCode::F11 => Some("fullscreen"),
@@ -1645,6 +1754,7 @@ impl ApplicationHandler<UserEvent> for App {
                             "volup" => self.send(HidEvent::Button { button: Button::VolumeUp }),
                             "screenshot" => self.screenshot(),
                             "record" => self.toggle_recording(),
+                            "touch-turn" => self.cycle_touch_turn(),
                             "probe" => self.start_probe(),
                             "stats" => {
                                 let on = !self.shared.overlay.load(Relaxed);
@@ -1889,11 +1999,10 @@ fn main() -> Result<()> {
         phone: None,
         link: None,
         size_level: DEFAULT_SIZE,
+        sized_for: None,
         bar: None,
         bar_cursor: None,
         hide_bar_at: None,
-        scroll_busy_until: Instant::now(),
-        scroll_pending: 0.0,
         shelf_files: Vec::new(),
         doc_apps: None,
         settings_waiting: false,

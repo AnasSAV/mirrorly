@@ -33,8 +33,10 @@ impl VideoSink {
 impl MediaSink for VideoSink {
     fn session_started(&mut self, info: &DeviceInfo, _keyframes: KeyframeRequester) {
         // The device's panel, before its first frame is drawn (an iPad's
-        // differs from the iPhone default; the window follows on Connected).
-        self.shared.view.lock().unwrap().screen = (info.screen_w, info.screen_h);
+        // differs from the iPhone default; the window follows on Connected
+        // and again once the first frame shows the stream's real shape).
+        // The previous device's picture size must not outlive its session.
+        self.shared.view.lock().unwrap().new_session((info.screen_w, info.screen_h));
         self.depack = Depacketizer::new();
         self.reported_lost = 0;
         self.waiting_key = true;
@@ -76,6 +78,18 @@ impl MediaSink for VideoSink {
             self.c().keyframe_requests.fetch_add(1, Relaxed);
         }
         need_keyframe
+    }
+
+    fn can_restart(&self) -> bool {
+        // A new stream has new timestamps, which a recording can't bridge.
+        self.shared.recording.lock().unwrap().is_none()
+    }
+
+    fn stream_restarted(&mut self) {
+        // The last picture stays up until the new stream's first one.
+        self.depack = Depacketizer::new();
+        self.reported_lost = 0;
+        self.waiting_key = true;
     }
 
     fn session_ended(&mut self) {
