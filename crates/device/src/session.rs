@@ -544,6 +544,59 @@ async fn prepare(
     Ok(Ok(Prepared { tunnel: t, media: m, fb, info }))
 }
 
+/// Notices when the screen settles after heavy movement. While much of the
+/// screen moves, the device's bitrate cap (6 Mbit/s) makes the picture coarse,
+/// and once it is still the encoder sends only tiny updates: the smears stay
+/// (seen on an iPad: 0.5 Mbit/s, no loss, picture still damaged). One full
+/// picture at that moment clears them.
+struct Settle {
+    /// Bits received in each of the last ten 100 ms slots.
+    slots: [u64; 10],
+    slot: u64,
+    was_busy: bool,
+    asked_us: Option<u64>,
+}
+
+impl Settle {
+    const SLOT_US: u64 = 100_000;
+    /// In one second: well above a full picture (up to 1.8 Mbit) on top of a
+    /// calm animated Home Screen (1.4 Mbit), so a refresh can't cause another.
+    const BUSY_BITS: u64 = 3_500_000;
+    /// In half a second: above that calm Home Screen (0.7 Mbit).
+    const CALM_BITS: u64 = 1_000_000;
+    const MIN_GAP_US: u64 = 5_000_000;
+
+    fn new(now: u64) -> Self {
+        Self { slots: [0; 10], slot: now / Self::SLOT_US, was_busy: false, asked_us: None }
+    }
+
+    /// Count a packet; true when a full picture should be asked for now.
+    fn on_packet(&mut self, now: u64, len: usize) -> bool {
+        let slot = now / Self::SLOT_US;
+        let mut ask = false;
+        if slot > self.slot {
+            // The half second before this slot is complete.
+            let gone = slot - self.slot;
+            for s in 1..=gone.min(10) {
+                self.slots[((self.slot + s) % 10) as usize] = 0;
+            }
+            self.slot = slot;
+            let recent: u64 = (1..=5).map(|b| self.slots[((slot + 10 - b) % 10) as usize]).sum();
+            let rested = self.asked_us.is_none_or(|t| now.saturating_sub(t) >= Self::MIN_GAP_US);
+            if self.was_busy && rested && recent <= Self::CALM_BITS {
+                self.was_busy = false;
+                self.asked_us = Some(now);
+                ask = true;
+            }
+        }
+        self.slots[(slot % 10) as usize] += len as u64 * 8;
+        if self.slots.iter().sum::<u64>() >= Self::BUSY_BITS {
+            self.was_busy = true;
+        }
+        ask
+    }
+}
+
 /// What the video really uses: one log line every few seconds.
 struct RateLog {
     since_us: u64,
@@ -610,6 +663,7 @@ async fn rx_loop<S: MediaSink>(
     use std::sync::atomic::Ordering::Relaxed;
     let mut pkts_in_frame = 0u32;
     let mut rate = RateLog::new(now_us());
+    let mut settle = Settle::new(now_us());
     loop {
         let dg = tokio::select! {
             _ = &mut cancel => return (sink, "stopped".into()),
@@ -630,6 +684,10 @@ async fn rx_loop<S: MediaSink>(
         fb.rx_state.on_packet(p.ssrc, p.sequence_number, p.timestamp);
         pkts_in_frame += 1;
         rate.on_packet(rx, dg.data.len(), p.marker, &fb);
+        if settle.on_packet(rx, dg.data.len()) {
+            tracing::info!("video: the screen settled after heavy movement; asking for a full picture");
+            fb.request_keyframe();
+        }
         if p.marker {
             fb.frame_ack(p.timestamp);
             fb.rx_state.frames.fetch_add(1, Relaxed);
@@ -686,4 +744,51 @@ async fn read_info(provider: &NoDelayUsbmux, udid: &str) -> Result<DeviceInfo> {
         _ => bail!("lockdown did not report the screen size"),
     };
     Ok(DeviceInfo { udid: udid.to_string(), name, product_type, ios_version, screen_w, screen_h, transport: Transport::Usb })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Settle;
+
+    /// Feed `secs` of 60 fps video at `mbit`; returns how often it asked.
+    fn feed(s: &mut Settle, now: &mut u64, secs: f64, mbit: f64) -> u32 {
+        let len = (mbit * 1e6 / 8.0 / 60.0) as usize;
+        (0..(secs * 60.0) as u32)
+            .filter(|_| {
+                *now += 16_667;
+                s.on_packet(*now, len)
+            })
+            .count() as u32
+    }
+
+    #[test]
+    fn asks_once_when_heavy_movement_settles() {
+        for calm in [0.5, 1.4] {
+            let mut now = 7_000_000;
+            let mut s = Settle::new(now);
+            assert_eq!(feed(&mut s, &mut now, 5.0, calm), 0, "calm from the start");
+            assert_eq!(feed(&mut s, &mut now, 30.0, 5.4), 0, "not while it still moves");
+            assert_eq!(feed(&mut s, &mut now, 0.9, calm), 1, "soon after it stops");
+            // The full picture arrives in a burst and must not count as movement.
+            assert!(!s.on_packet(now + 1, 215_000));
+            assert_eq!(feed(&mut s, &mut now, 20.0, calm), 0);
+        }
+    }
+
+    #[test]
+    fn stop_and_go_does_not_flood() {
+        let mut now = 0;
+        let mut s = Settle::new(now);
+        let asked: u32 = (0..20).map(|_| feed(&mut s, &mut now, 1.0, 5.4) + feed(&mut s, &mut now, 1.0, 0.5)).sum();
+        assert!((4..=8).contains(&asked), "{asked} in 40 s");
+    }
+
+    #[test]
+    fn a_gap_without_video_counts_as_calm() {
+        let mut now = 0;
+        let mut s = Settle::new(now);
+        feed(&mut s, &mut now, 3.0, 5.4);
+        now += 4_000_000;
+        assert!(s.on_packet(now, 500));
+    }
 }
