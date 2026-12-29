@@ -80,6 +80,18 @@ impl MediaSink for VideoSink {
         need_keyframe
     }
 
+    fn can_restart(&self) -> bool {
+        // A new stream has new timestamps, which a recording can't bridge.
+        self.shared.recording.lock().unwrap().is_none()
+    }
+
+    fn stream_restarted(&mut self) {
+        // The last picture stays up until the new stream's first one.
+        self.depack = Depacketizer::new();
+        self.reported_lost = 0;
+        self.waiting_key = true;
+    }
+
     fn session_ended(&mut self) {
         let _ = self.tx.send(DecoderInput::Reset);
     }

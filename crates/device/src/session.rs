@@ -71,6 +71,11 @@ pub trait MediaSink: Send + 'static {
     /// One video RTP packet. Return `true` if the stream is broken and needs
     /// a keyframe (loss, corrupt access unit).
     fn rtp(&mut self, seq: u16, ts: u32, marker: bool, payload: &[u8], rx_us: u64) -> bool;
+    /// Whether the stream may be replaced by a new one right now.
+    fn can_restart(&self) -> bool;
+    /// The same session goes on with a new stream (new sequence numbers and
+    /// timestamps, starting with a full picture).
+    fn stream_restarted(&mut self);
     fn session_ended(&mut self);
 }
 
@@ -299,7 +304,7 @@ async fn run_once<S: MediaSink>(
         r = prepare(on_event, opts, target.as_deref()) => r,
         _ = turned_off(chans.want.clone()) => return (sink, USER_DISCONNECT.into()),
     };
-    let Prepared { mut tunnel, media: m, fb, info } = match prepared {
+    let Prepared { mut tunnel, media: mut m, mut fb, info } = match prepared {
         Ok(Ok(p)) => p,
         Ok(Err(reason)) => return (sink, reason),
         Err(e) => return (sink, format!("{e:#}")),
@@ -309,90 +314,117 @@ async fn run_once<S: MediaSink>(
     // The sink moves into the receive task for the session and comes back
     // when that task ends.
     sink.session_started(&info, keyframes.clone());
-    let (cancel_tx, cancel_rx) = oneshot::channel();
-    let mut rx_task = tokio::spawn(rx_loop(sink, m.video.clone(), fb.clone(), opts.now_us, cancel_rx));
+    let mut rx = Rx { sink, throttle: Throttle::new((opts.now_us)()), stats: stats.clone() };
+    // Clipboard file transfer, on its own connection to the phone; it goes
+    // on while the stream is replaced.
+    let mut clip_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut first = true;
+    // Once per stream: usually one, more when the device throttles it.
+    let (rx, reason) = loop {
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        let mut rx_task = tokio::spawn(rx_loop(rx, m.video.clone(), fb.clone(), opts.now_us, cancel_rx));
 
-    let hid = connect_hid(&mut tunnel, opts.hid_settle).await;
-    let (sink, reason) = match hid {
-        Err(e) => {
-            let _ = cancel_tx.send(());
-            match rx_task.await {
-                Ok((s, _)) => (s, format!("{e:#}")),
-                Err(_) => panic!("receive task panicked"),
+        let hid = connect_hid(&mut tunnel, opts.hid_settle).await;
+        let (mut back, end) = match hid {
+            Err(e) => {
+                let _ = cancel_tx.send(());
+                match rx_task.await {
+                    Ok((s, _)) => (s, End::Over(format!("{e:#}"))),
+                    Err(_) => panic!("receive task panicked"),
+                }
+            }
+            Ok((uhs, indigo)) => {
+                let (rx_q, stats2, now_us) = (chans.hid_rx.clone(), stats.clone(), opts.now_us);
+                // Over Wi-Fi, iOS ignores universalhidservice touch reports but
+                // accepts Indigo digitizer events (measured 2026-10-18: a tap on
+                // Settings did nothing via UHS, opened it via Indigo; drags work).
+                // USB keeps the UHS path verified in Phases 0-1.
+                let touch_path = match std::env::var("MIRROR_TOUCH").as_deref() {
+                    Ok("indigo") => hid::TouchPath::Indigo,
+                    Ok("uhs") => hid::TouchPath::Uhs,
+                    _ if info.transport == Transport::Wifi => hid::TouchPath::Indigo,
+                    _ => hid::TouchPath::Uhs,
+                };
+                tracing::info!("touch path: {touch_path:?}");
+                let mut hid_task = tokio::spawn(async move {
+                    let mut rx = rx_q.lock().await;
+                    // Drop anything queued before input was possible.
+                    while rx.try_recv().is_ok() {}
+                    hid::run(uhs, indigo, &mut rx, now_us, stats2, touch_path).await
+                });
+                if clip_task.is_none() {
+                    let ev = events.clone();
+                    let bridge = clipboard::Bridge::new(
+                        tunnel.adapter.clone(),
+                        tunnel.handshake.clone(),
+                        chans.hid_tx.clone(),
+                        now_us,
+                        move |c| ev(DeviceEvent::Clipboard(c)),
+                    );
+                    let q = chans.clip_rx.clone();
+                    clip_task = Some(tokio::spawn(async move {
+                        let mut rx = q.lock().await;
+                        while rx.try_recv().is_ok() {}
+                        bridge.run(&mut rx).await;
+                    }));
+                }
+                let on_wifi = info.transport == Transport::Wifi;
+                if std::mem::take(&mut first) {
+                    on_event(DeviceEvent::Connected(info.clone()));
+                }
+                tokio::select! {
+                    r = &mut rx_task => {
+                        hid_task.abort();
+                        r.expect("receive task panicked")
+                    }
+                    // The user disconnected: stop streaming, let go of the phone.
+                    _ = turned_off(chans.want.clone()) => {
+                        hid_task.abort();
+                        let _ = cancel_tx.send(());
+                        let (s, _) = rx_task.await.expect("receive task panicked");
+                        (s, End::Over(USER_DISCONNECT.into()))
+                    }
+                    // USB is preferred: leave Wi-Fi as soon as a cable appears.
+                    _ = usb_appears(target.as_deref()), if on_wifi => {
+                        hid_task.abort();
+                        let _ = cancel_tx.send(());
+                        let (s, _) = rx_task.await.expect("receive task panicked");
+                        (s, End::Over("USB connected; switching to USB".into()))
+                    }
+                    r = &mut hid_task => {
+                        let _ = cancel_tx.send(());
+                        let (s, _) = rx_task.await.expect("receive task panicked");
+                        let reason = match r {
+                            Ok(Err(e)) => format!("input channel failed: {e:#}"),
+                            _ => "input task ended".into(),
+                        };
+                        (s, End::Over(reason))
+                    }
+                }
+            }
+        };
+        match end {
+            End::Over(reason) => break (back, reason),
+            End::Throttled => {
+                let t = (opts.now_us)();
+                let _ = tokio::time::timeout(Duration::from_secs(1), m.client.stop_media_stream()).await;
+                let again = tokio::time::timeout(Duration::from_secs(5), start_stream(&mut tunnel, opts)).await;
+                match again {
+                    Ok(Ok((m2, fb2))) => (m, fb) = (m2, fb2),
+                    Ok(Err(e)) => break (back, format!("restarting the video: {e:#}")),
+                    Err(_) => break (back, "restarting the video timed out".into()),
+                }
+                *keyframes.0.lock().unwrap() = Some(fb.clone());
+                back.sink.stream_restarted();
+                tracing::info!("video: new stream after {} ms", ((opts.now_us)() - t) / 1000);
+                rx = back;
             }
         }
-        Ok((uhs, indigo)) => {
-            let (rx_q, stats2, now_us) = (chans.hid_rx.clone(), stats.clone(), opts.now_us);
-            // Over Wi-Fi, iOS ignores universalhidservice touch reports but
-            // accepts Indigo digitizer events (measured 2026-10-18: a tap on
-            // Settings did nothing via UHS, opened it via Indigo; drags work).
-            // USB keeps the UHS path verified in Phases 0-1.
-            let touch_path = match std::env::var("MIRROR_TOUCH").as_deref() {
-                Ok("indigo") => hid::TouchPath::Indigo,
-                Ok("uhs") => hid::TouchPath::Uhs,
-                _ if info.transport == Transport::Wifi => hid::TouchPath::Indigo,
-                _ => hid::TouchPath::Uhs,
-            };
-            tracing::info!("touch path: {touch_path:?}");
-            let mut hid_task = tokio::spawn(async move {
-                let mut rx = rx_q.lock().await;
-                // Drop anything queued before input was possible.
-                while rx.try_recv().is_ok() {}
-                hid::run(uhs, indigo, &mut rx, now_us, stats2, touch_path).await
-            });
-            // Clipboard file transfer, on its own connection to the phone.
-            let clip_task = {
-                let ev = events.clone();
-                let bridge = clipboard::Bridge::new(
-                    tunnel.adapter.clone(),
-                    tunnel.handshake.clone(),
-                    chans.hid_tx.clone(),
-                    now_us,
-                    move |c| ev(DeviceEvent::Clipboard(c)),
-                );
-                let q = chans.clip_rx.clone();
-                tokio::spawn(async move {
-                    let mut rx = q.lock().await;
-                    while rx.try_recv().is_ok() {}
-                    bridge.run(&mut rx).await
-                })
-            };
-            let on_wifi = info.transport == Transport::Wifi;
-            on_event(DeviceEvent::Connected(info));
-            let ended = tokio::select! {
-                r = &mut rx_task => {
-                    hid_task.abort();
-                    r.expect("receive task panicked")
-                }
-                // The user disconnected: stop streaming, let go of the phone.
-                _ = turned_off(chans.want.clone()) => {
-                    hid_task.abort();
-                    let _ = cancel_tx.send(());
-                    let (s, _) = rx_task.await.expect("receive task panicked");
-                    (s, USER_DISCONNECT.into())
-                }
-                // USB is preferred: leave Wi-Fi as soon as a cable appears.
-                _ = usb_appears(target.as_deref()), if on_wifi => {
-                    hid_task.abort();
-                    let _ = cancel_tx.send(());
-                    let (s, _) = rx_task.await.expect("receive task panicked");
-                    (s, "USB connected; switching to USB".into())
-                }
-                r = &mut hid_task => {
-                    let _ = cancel_tx.send(());
-                    let (s, _) = rx_task.await.expect("receive task panicked");
-                    let reason = match r {
-                        Ok(Err(e)) => format!("input channel failed: {e:#}"),
-                        _ => "input task ended".into(),
-                    };
-                    (s, reason)
-                }
-            };
-            clip_task.abort();
-            ended
-        }
     };
-    let mut sink = sink;
+    if let Some(t) = clip_task {
+        t.abort();
+    }
+    let mut sink = rx.sink;
     sink.session_ended();
 
     let mut client = m.client;
@@ -537,11 +569,165 @@ async fn prepare(
         return Ok(Err("Developer Disk Image installed; reconnecting".into()));
     }
 
-    let m = media::start(&mut t, 1).await?;
+    let (m, fb) = start_stream(&mut t, opts).await?;
+    Ok(Ok(Prepared { tunnel: t, media: m, fb, info }))
+}
+
+async fn start_stream(t: &mut crate::conn::Tunnel, opts: &Options) -> Result<(media::MediaSession, Feedback)> {
+    let m = media::start(t, 1).await?;
     let rtcp_port = m.rtcp_port.ok_or_else(|| anyhow!("device answer has no RTCP port"))?;
     let fb = feedback::spawn(m.video.clone(), rtcp_port, m.our_ssrc, opts.rctl, true);
     tracing::info!("media stream up in {:.0} ms", m.start_ms);
-    Ok(Ok(Prepared { tunnel: t, media: m, fb, info }))
+    Ok((m, fb))
+}
+
+/// What the receive task holds for a session, handed from stream to stream.
+struct Rx<S> {
+    sink: S,
+    throttle: Throttle,
+    stats: Arc<HidStats>,
+}
+
+/// Why the receive task ended.
+enum End {
+    Over(String),
+    /// The device cut its bitrate and stays there: start a new stream.
+    Throttled,
+}
+
+/// What to do about a stream that may be throttled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Check {
+    Nothing,
+    /// Looks throttled: ask for a full picture and see how big it is.
+    AskPicture,
+    /// It is throttled.
+    Restart,
+}
+
+/// Notices a stream the device has throttled: many frames a second with next
+/// to nothing in them (seen: 5 Mbit/s to 0.3, for minutes, until a new
+/// stream). A calm screen can look the same, so two full pictures in a row
+/// settle it: a throttled encoder sent 13-25 KB, a healthy one nearly always
+/// 47-270 KB. A restart that doesn't bring the rate back makes the next one
+/// wait twice as long.
+struct Throttle {
+    second_us: u64,
+    bits: u64,
+    frames: u32,
+    /// Bytes of the current frame, and of the largest one this second.
+    frame_bytes: u64,
+    largest: u64,
+    /// Seconds in a row that looked throttled.
+    low: u32,
+    had_traffic: bool,
+    asked: bool,
+    /// Full pictures in a row that were small.
+    small: u32,
+    /// No new question before this, unless there is real traffic first.
+    ask_after_us: u64,
+    restarted_us: Option<u64>,
+    wait_us: u64,
+}
+
+impl Throttle {
+    /// Low enough for a 24 fps film; a still screen has 22 fps.
+    const FPS: u32 = 20;
+    /// Seen throttled with up to 0.8 Mbit in a second.
+    const LOW_BITS: u64 = 900_000;
+    const TRAFFIC_BITS: u64 = 2_500_000;
+    const LOW_SECONDS: u32 = 4;
+    const SMALL_PICTURE: u64 = 35_000;
+    const SMALL_PICTURES: u32 = 2;
+    const ASK_AGAIN_US: u64 = 60_000_000;
+    const MIN_WAIT_US: u64 = 60_000_000;
+    const MAX_WAIT_US: u64 = 600_000_000;
+    /// The first full picture is over; what follows shows the real rate.
+    const JUDGE_FROM_US: u64 = 2_000_000;
+    const JUDGE_UNTIL_US: u64 = 10_000_000;
+    const RECOVERED_BITS: u64 = 1_000_000;
+
+    fn new(now: u64) -> Self {
+        Self {
+            second_us: now,
+            bits: 0,
+            frames: 0,
+            frame_bytes: 0,
+            largest: 0,
+            low: 0,
+            had_traffic: false,
+            asked: false,
+            small: 0,
+            ask_after_us: 0,
+            restarted_us: None,
+            wait_us: Self::MIN_WAIT_US,
+        }
+    }
+
+    /// Count a packet. `Restart` repeats every second until `restarting`, so
+    /// the caller can wait for a good moment.
+    fn on_packet(&mut self, now: u64, len: usize, end_of_frame: bool) -> Check {
+        self.bits += len as u64 * 8;
+        self.frame_bytes += len as u64;
+        if end_of_frame {
+            self.frames += 1;
+            self.largest = self.largest.max(self.frame_bytes);
+            self.frame_bytes = 0;
+        }
+        let us = now.saturating_sub(self.second_us);
+        if us < 1_000_000 {
+            return Check::Nothing;
+        }
+        // A longer gap (no video for a while) is not a throttled second.
+        let whole = us < 1_500_000;
+        let (bits, frames, largest) = (self.bits, self.frames, self.largest);
+        (self.second_us, self.bits, self.frames, self.largest) = (now, 0, 0, 0);
+        if let Some(t) = self.restarted_us {
+            let age = now.saturating_sub(t);
+            if (Self::JUDGE_FROM_US + 1_000_000..Self::JUDGE_UNTIL_US).contains(&age) && bits >= Self::RECOVERED_BITS {
+                self.wait_us = Self::MIN_WAIT_US;
+            }
+        }
+        if bits >= Self::TRAFFIC_BITS {
+            self.had_traffic = true;
+            self.ask_after_us = 0;
+        }
+        if std::mem::take(&mut self.asked) {
+            // The answer to last second's question.
+            // The rate must still be low, apart from that picture.
+            if whole && largest <= Self::SMALL_PICTURE && bits.saturating_sub(largest * 8) <= Self::LOW_BITS {
+                self.small += 1;
+            } else {
+                self.low = 0;
+                self.small = 0;
+                self.ask_after_us = now + Self::ASK_AGAIN_US;
+            }
+        } else if whole && frames >= Self::FPS && bits <= Self::LOW_BITS {
+            self.low += 1;
+        } else {
+            self.low = 0;
+            self.small = 0;
+        }
+        let rested = self.restarted_us.is_none_or(|t| now.saturating_sub(t) >= self.wait_us);
+        if !rested {
+            Check::Nothing
+        } else if self.small >= Self::SMALL_PICTURES {
+            Check::Restart
+        } else if self.had_traffic && self.low >= Self::LOW_SECONDS && now >= self.ask_after_us {
+            self.asked = true;
+            Check::AskPicture
+        } else {
+            Check::Nothing
+        }
+    }
+
+    fn restarting(&mut self, now: u64) {
+        // Doubled in advance; set back when the new stream does better.
+        if self.restarted_us.is_some() {
+            self.wait_us = (self.wait_us * 2).min(Self::MAX_WAIT_US);
+        }
+        *self = Self { restarted_us: Some(now), wait_us: self.wait_us, ..Self::new(now) };
+    }
 }
 
 /// Notices when the screen settles after heavy movement. While much of the
@@ -654,22 +840,22 @@ impl RateLog {
 }
 
 async fn rx_loop<S: MediaSink>(
-    mut sink: S,
+    mut st: Rx<S>,
     video: Arc<UdpSocketHandle>,
     fb: Feedback,
     now_us: fn() -> u64,
     mut cancel: oneshot::Receiver<()>,
-) -> (S, String) {
+) -> (Rx<S>, End) {
     use std::sync::atomic::Ordering::Relaxed;
     let mut pkts_in_frame = 0u32;
     let mut rate = RateLog::new(now_us());
     let mut settle = Settle::new(now_us());
     loop {
         let dg = tokio::select! {
-            _ = &mut cancel => return (sink, "stopped".into()),
+            _ = &mut cancel => return (st, End::Over("stopped".into())),
             r = tokio::time::timeout(Duration::from_secs(5), video.recv()) => match r {
-                Err(_) => return (sink, "no video for 5 s (is the phone locked?)".into()),
-                Ok(Err(e)) => return (sink, format!("video socket closed: {e}")),
+                Err(_) => return (st, End::Over("no video for 5 s (is the phone locked?)".into())),
+                Ok(Err(e)) => return (st, End::Over(format!("video socket closed: {e}"))),
                 Ok(Ok(dg)) => dg,
             },
         };
@@ -694,8 +880,22 @@ async fn rx_loop<S: MediaSink>(
             fb.rx_state.last_frame_pkts.store(pkts_in_frame, Relaxed);
             pkts_in_frame = 0;
         }
-        if sink.rtp(p.sequence_number, p.timestamp, p.marker, p.payload, rx) {
+        if st.sink.rtp(p.sequence_number, p.timestamp, p.marker, p.payload, rx) {
             fb.request_keyframe();
+        }
+        let check = st.throttle.on_packet(rx, dg.data.len(), p.marker);
+        if check == Check::AskPicture {
+            fb.request_keyframe();
+        }
+        // Never under the user's finger: input needs a running stream.
+        if check == Check::Restart
+            && !st.stats.held.load(Relaxed)
+            && rx.saturating_sub(st.stats.last_input_us.load(Relaxed)) >= 1_000_000
+            && st.sink.can_restart()
+        {
+            st.throttle.restarting(rx);
+            tracing::warn!("video: the device throttled the stream; starting a new one");
+            return (st, End::Throttled);
         }
     }
 }
@@ -748,7 +948,129 @@ async fn read_info(provider: &NoDelayUsbmux, udid: &str) -> Result<DeviceInfo> {
 
 #[cfg(test)]
 mod tests {
-    use super::Settle;
+    use super::{Check, Settle, Throttle};
+
+    /// One second of video per `(Mbit/s, fps)`. Full pictures come back
+    /// `picture` bytes large. Returns the questions, and the seconds of the
+    /// restarts.
+    fn play(t: &mut Throttle, now: &mut u64, video: &[(f64, u32)], picture: usize) -> (u32, Vec<usize>) {
+        let (mut asked, mut restarts, mut full) = (0, Vec::new(), false);
+        for (sec, &(mbit, fps)) in video.iter().enumerate() {
+            for _ in 0..fps {
+                *now += 1_000_000 / fps as u64;
+                let len = if std::mem::take(&mut full) { picture } else { (mbit * 1e6 / 8.0 / fps as f64) as usize };
+                match t.on_packet(*now, len, true) {
+                    Check::Nothing => {}
+                    Check::AskPicture => {
+                        asked += 1;
+                        full = true;
+                    }
+                    Check::Restart => {
+                        restarts.push(sec);
+                        t.restarting(*now);
+                    }
+                }
+            }
+        }
+        (asked, restarts)
+    }
+
+    const THROTTLED: usize = 17_000;
+    const HEALTHY: usize = 140_000;
+
+    /// Three recorded streams that were throttled, from a few seconds before.
+    #[test]
+    fn recorded_throttling_is_caught() {
+        let fps60 = [(5.4, 60), (5.0, 60), (5.1, 60), (4.6, 60), (1.4, 60), (0.2, 60), (0.2, 60), (0.2, 60), (0.2, 59), (0.4, 60), (0.33, 60), (0.35, 60)];
+        let fps35 = [(5.47, 34), (5.39, 36), (4.03, 34), (0.68, 36), (0.57, 34), (0.54, 36), (0.69, 34), (0.45, 36), (0.39, 34), (0.32, 36)];
+        let fps28 = [(5.18, 29), (5.21, 28), (4.05, 29), (0.34, 27), (0.39, 26), (0.3, 30), (0.35, 25), (0.34, 27), (0.3, 26), (0.33, 28)];
+        for (video, cut) in [(&fps60[..], 5), (&fps35, 3), (&fps28, 3)] {
+            let mut now = 5_000_000;
+            let mut t = Throttle::new(now);
+            let (_, restarts) = play(&mut t, &mut now, video, THROTTLED);
+            assert_eq!(restarts.len(), 1, "{video:?}");
+            assert!(restarts[0] - cut <= 6, "{restarts:?}");
+        }
+    }
+
+    #[test]
+    fn throttled_film_is_restarted_each_time() {
+        let mut now = 5_000_000;
+        let mut t = Throttle::new(now);
+        for _ in 0..3 {
+            assert_eq!(play(&mut t, &mut now, &[(5.2, 24); 70], HEALTHY), (0, vec![]), "healthy");
+            assert_eq!(play(&mut t, &mut now, &[(0.3, 24); 8], THROTTLED).1.len(), 1);
+        }
+        play(&mut t, &mut now, &[(5.2, 24); 10], HEALTHY);
+        assert_eq!(t.wait_us, Throttle::MIN_WAIT_US);
+    }
+
+    #[test]
+    fn calm_screens_are_left_alone() {
+        // After real traffic: a still screen, a small animation, a quiet film.
+        for calm in [(0.05, 22), (0.4, 60), (0.7, 24)] {
+            let mut now = 0;
+            let mut t = Throttle::new(now);
+            play(&mut t, &mut now, &[(5.0, 60); 5], HEALTHY);
+            let (asked, restarts) = play(&mut t, &mut now, &[calm; 600], HEALTHY);
+            assert!(restarts.is_empty(), "{calm:?}");
+            assert!((1..=10).contains(&asked), "about one question a minute: {asked}");
+        }
+        // Enough data (a Home Screen that wiggles), or none before: no question.
+        let mut now = 0;
+        let mut t = Throttle::new(now);
+        assert_eq!(play(&mut t, &mut now, &[(0.4, 60); 60], HEALTHY).0, 0);
+        play(&mut t, &mut now, &[(5.0, 60); 5], HEALTHY);
+        assert_eq!(play(&mut t, &mut now, &[(1.3, 40); 60], HEALTHY).0, 0);
+    }
+
+    #[test]
+    fn throttling_after_a_calm_screen_is_caught() {
+        let mut now = 0;
+        let mut t = Throttle::new(now);
+        play(&mut t, &mut now, &[(5.0, 60); 5], HEALTHY);
+        play(&mut t, &mut now, &[(0.05, 22); 8], HEALTHY);
+        play(&mut t, &mut now, &[(5.0, 24); 5], HEALTHY);
+        assert_eq!(play(&mut t, &mut now, &[(0.3, 24); 8], THROTTLED).1.len(), 1);
+    }
+
+    #[test]
+    fn one_small_picture_is_not_enough() {
+        let mut now = 0;
+        let mut t = Throttle::new(now);
+        play(&mut t, &mut now, &[(5.0, 60); 5], HEALTHY);
+        // Low for a while, a small answer, and real video again.
+        let video = [(0.3, 48), (0.3, 48), (0.3, 48), (0.3, 48), (0.3, 48), (0.3, 48), (4.0, 48), (4.0, 48)];
+        assert_eq!(play(&mut t, &mut now, &video, THROTTLED), (2, vec![]));
+    }
+
+    #[test]
+    fn at_most_one_restart_a_minute() {
+        let mut now = 0;
+        let mut t = Throttle::new(now);
+        let mut all = Vec::new();
+        for _ in 0..20 {
+            let from = now;
+            play(&mut t, &mut now, &[(5.0, 60); 4], HEALTHY);
+            let (_, r) = play(&mut t, &mut now, &[(0.3, 60); 26], THROTTLED);
+            all.extend(r.iter().map(|s| from / 1_000_000 + 4 + *s as u64));
+        }
+        assert!(all.len() > 1 && all.windows(2).all(|w| w[1] - w[0] >= 60), "{all:?}");
+    }
+
+    #[test]
+    fn useless_restarts_wait_longer_each_time() {
+        let mut now = 0;
+        let mut t = Throttle::new(now);
+        let mut waits = Vec::new();
+        for _ in 0..4 {
+            t.had_traffic = true;
+            let from = now;
+            while play(&mut t, &mut now, &[(0.3, 60)], THROTTLED).1.is_empty() {}
+            waits.push((now - from) / 1_000_000);
+        }
+        assert!(waits.windows(2).skip(1).all(|w| w[1] > w[0]), "{waits:?}");
+    }
 
     /// Feed `secs` of 60 fps video at `mbit`; returns how often it asked.
     fn feed(s: &mut Settle, now: &mut u64, secs: f64, mbit: f64) -> u32 {

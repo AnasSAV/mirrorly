@@ -10,7 +10,7 @@ use std::{
     collections::BinaryHeap,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
     time::Duration,
 };
@@ -38,6 +38,10 @@ pub struct HidStats {
     pub coalesced: AtomicU64,
     /// Last window-event -> send-start delay, µs.
     pub last_queue_us: AtomicU64,
+    /// A finger, button or key is down, or a scripted gesture is running.
+    pub held: AtomicBool,
+    /// When input last went to the device, µs.
+    pub last_input_us: AtomicU64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -87,6 +91,9 @@ pub(crate) async fn run(
     let mut seq = 0u64;
     let mut batch = Vec::new();
     let mut touching = false;
+    let mut edge = false;
+    let mut keys: Vec<u16> = Vec::new();
+    stats.held.store(false, Relaxed);
     loop {
         let next = sched.peek().map(|Reverse(d)| d.0);
         tokio::select! {
@@ -107,9 +114,17 @@ pub(crate) async fn run(
                     match ev {
                         HidEvent::Touch { .. } => touching = true,
                         HidEvent::Release { .. } => touching = false,
+                        HidEvent::Edge { phase, .. } => edge = phase != EdgePhase::End,
+                        HidEvent::Key { usage, down } => {
+                            keys.retain(|k| *k != usage);
+                            if down {
+                                keys.push(usage);
+                            }
+                        }
                         _ => {}
                     }
                     stats.last_queue_us.store(now_us().saturating_sub(t), Relaxed);
+                    stats.last_input_us.store(now_us(), Relaxed);
                     let now = Instant::now();
                     for (delay, op) in expand(ev) {
                         let op = route_touch(op, touch_path, &mut indigo_touch_down);
@@ -129,9 +144,11 @@ pub(crate) async fn run(
                     let Reverse(Due(_, _, op)) = sched.pop().unwrap();
                     exec(&mut uhs, &mut indigo, op).await?;
                     stats.sent.fetch_add(1, Relaxed);
+                    stats.last_input_us.store(now_us(), Relaxed);
                 }
             }
         }
+        stats.held.store(touching || edge || !keys.is_empty() || !sched.is_empty(), Relaxed);
     }
 }
 
