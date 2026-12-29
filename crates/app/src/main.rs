@@ -84,7 +84,7 @@ struct Args {
     #[arg(long)]
     vsync: bool,
     /// RTCP RCTL report layout sent to the phone's encoder.
-    #[arg(long, value_enum, default_value_t = Rctl::Pmd3)]
+    #[arg(long, value_enum, default_value_t = Rctl::Idevice)]
     rctl: Rctl,
     /// Do not install the Developer Disk Image automatically.
     #[arg(long)]

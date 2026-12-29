@@ -25,8 +25,11 @@ use tokio::sync::mpsc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RctlMode {
-    #[default]
+    /// An iPad (iPadOS 27.3) throttled its video to about 0.3 Mbit/s 38-40 s
+    /// into every timed stream with this one (3 of 3).
     Pmd3,
+    /// Held 5 Mbit/s for 8 minutes on the same iPad.
+    #[default]
     Idevice,
     Off,
 }
