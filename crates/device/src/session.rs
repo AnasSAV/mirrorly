@@ -544,6 +544,62 @@ async fn prepare(
     Ok(Ok(Prepared { tunnel: t, media: m, fb, info }))
 }
 
+/// What the video really uses: one log line every few seconds.
+struct RateLog {
+    since_us: u64,
+    bytes: u64,
+    frames: u32,
+    frame_bytes: u64,
+    largest_frame: u64,
+    /// Bytes in the current second, and the busiest second so far.
+    second: (u64, u64),
+    busiest: u64,
+    first_frame: bool,
+}
+
+impl RateLog {
+    const EVERY_US: u64 = 5_000_000;
+
+    fn new(now: u64) -> Self {
+        Self { since_us: now, bytes: 0, frames: 0, frame_bytes: 0, largest_frame: 0, second: (now, 0), busiest: 0, first_frame: true }
+    }
+
+    fn on_packet(&mut self, now: u64, len: usize, end_of_frame: bool, fb: &Feedback) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let st = &fb.rx_state;
+        let len = len as u64;
+        self.bytes += len;
+        self.frame_bytes += len;
+        if now.saturating_sub(self.second.0) >= 1_000_000 {
+            self.second = (now, 0);
+        }
+        self.second.1 += len;
+        self.busiest = self.busiest.max(self.second.1);
+        if end_of_frame {
+            self.frames += 1;
+            self.largest_frame = self.largest_frame.max(self.frame_bytes);
+            if std::mem::take(&mut self.first_frame) {
+                tracing::info!("video: first frame {} KB", self.frame_bytes / 1000);
+            }
+            self.frame_bytes = 0;
+        }
+        let us = now.saturating_sub(self.since_us);
+        if us >= Self::EVERY_US {
+            let expected = st.highest_ext_seq.load(Relaxed).wrapping_sub(st.base_seq.load(Relaxed)) as u64 + 1;
+            let missing = expected.saturating_sub(st.packets.load(Relaxed));
+            tracing::info!(
+                "video: {:.2} Mbit/s, busiest second {:.2} Mbit/s, {:.1} fps, largest frame {} KB, {missing} packets missing and {} full pictures asked for this session",
+                self.bytes as f64 * 8.0 / us as f64,
+                self.busiest as f64 * 8.0 / 1e6,
+                self.frames as f64 * 1e6 / us as f64,
+                self.largest_frame / 1000,
+                fb.keyframe_requests.load(Relaxed),
+            );
+            *self = Self { first_frame: false, ..Self::new(now) };
+        }
+    }
+}
+
 async fn rx_loop<S: MediaSink>(
     mut sink: S,
     video: Arc<UdpSocketHandle>,
@@ -553,6 +609,7 @@ async fn rx_loop<S: MediaSink>(
 ) -> (S, String) {
     use std::sync::atomic::Ordering::Relaxed;
     let mut pkts_in_frame = 0u32;
+    let mut rate = RateLog::new(now_us());
     loop {
         let dg = tokio::select! {
             _ = &mut cancel => return (sink, "stopped".into()),
@@ -572,6 +629,7 @@ async fn rx_loop<S: MediaSink>(
         }
         fb.rx_state.on_packet(p.ssrc, p.sequence_number, p.timestamp);
         pkts_in_frame += 1;
+        rate.on_packet(rx, dg.data.len(), p.marker, &fb);
         if p.marker {
             fb.frame_ack(p.timestamp);
             fb.rx_state.frames.fetch_add(1, Relaxed);
